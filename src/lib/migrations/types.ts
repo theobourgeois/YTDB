@@ -49,6 +49,19 @@ export type MigrationStep = {
   revertSql?: string;
   /** How the apply file's own transaction control is handled. */
   transaction: TransactionMode;
+  /** The worktrees this copy was read from, when the saved folder's checkout does not have it. */
+  origins?: MigrationOrigin[];
+};
+
+/** A worktree of the repository, named by its branch. */
+export type MigrationOrigin = { branch: string; path: string };
+
+/** One version that two checkouts hold different SQL for. */
+export type MigrationConflict = {
+  version: string;
+  /** The copy the set uses: the saved folder's when it has one, else the newest. */
+  used: MigrationOrigin;
+  others: MigrationOrigin[];
 };
 
 export type MigrationSet = {
@@ -69,6 +82,9 @@ export type MigrationSet = {
    * here, bar its note, which is written back to the folder so it travels with the branch.
    */
   source?: { root: string; path: string; notePath?: string };
+  /** Worktrees that add SQL the saved folder's checkout does not have. */
+  origins?: MigrationOrigin[];
+  conflicts?: MigrationConflict[];
 };
 
 /** Longest note kept; a note is a few lines on how to run something, not documentation. */
@@ -112,7 +128,7 @@ export type RepoRead = {
   git: { branch: string; commit: string; dirty: boolean } | null;
   /** Every checkout that has this folder, main first; empty outside git. */
   checkouts: RepoCheckout[];
-  /** Top folder of the checkout that was read, one of `checkouts`. */
+  /** The one worktree that was read, when one was picked; null when every checkout was merged. */
   checkout: string | null;
 };
 

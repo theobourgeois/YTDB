@@ -4,10 +4,12 @@ import { readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/pr
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { mergeWorktreeSets, type WorktreeCopy } from "./merge";
 import { mergeFiles, parseMigrationFiles, type ImportedFile } from "./parse";
 import {
   MAX_NOTE_LENGTH,
   repoSetId,
+  type MigrationOrigin,
   type MigrationSet,
   type NoteResult,
   type RepoCheckout,
@@ -146,8 +148,13 @@ async function describeCheckout(root: string): Promise<RepoRead["git"]> {
   return { branch, commit: commit ?? "", dirty: Boolean(status) };
 }
 
+type Checkout = RepoCheckout & {
+  /** The commit it has checked out. */
+  head: string;
+};
+
 type Checkouts = {
-  list: RepoCheckout[];
+  list: Checkout[];
   /** Where the folder sits inside any one checkout, like `src/lib/supabase/migrations`. */
   subpath: string;
   /** Top folder of the checkout the saved folder itself is in. */
@@ -168,7 +175,7 @@ async function findCheckouts(folder: string): Promise<Checkouts | null> {
   // Git answers with the real path, so the saved one is resolved the same way before comparing.
   const subpath = relative(top, await realpath(folder));
 
-  const found: { path: string; branch: string; usable: boolean }[] = [];
+  const found: { path: string; head: string; branch: string; usable: boolean }[] = [];
   for (const block of listing.split(/\n\s*\n/)) {
     const lines = block.split("\n");
     const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
@@ -177,38 +184,137 @@ async function findCheckouts(folder: string): Promise<Checkouts | null> {
     const head = lines.find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length) ?? "";
     found.push({
       path,
+      head,
       branch: ref ? ref.replace(/^refs\/heads\//, "") : head.slice(0, 7),
       usable: !lines.some((line) => line === "bare" || line.startsWith("prunable")),
     });
   }
 
-  const list: RepoCheckout[] = [];
+  const list: Checkout[] = [];
   for (const [index, item] of found.entries()) {
     if (!item.usable || !(await isDirectory(join(item.path, subpath)))) continue;
-    list.push({ path: item.path, branch: item.branch, main: index === 0 });
+    list.push({ path: item.path, branch: item.branch, main: index === 0, head: item.head });
   }
   return { list, subpath, current: top };
 }
 
 /**
- * Reads a migrations folder, from the checkout named by `checkoutInput` when it
- * is another worktree of the same repository. A checkout that has since been
- * removed falls back to the folder as saved rather than failing.
+ * Reads a migrations folder. With no checkout named, every worktree of the
+ * repository is folded into the saved folder's list, so work on any branch shows
+ * without hunting for it. Naming a checkout reads that one worktree alone; one
+ * that has since been removed falls back to the folder as saved.
  */
 export async function readRepo(input: string, checkoutInput: string | null = null): Promise<RepoRead> {
   const saved = resolveRoot(input);
   const checkouts = (await isDirectory(saved)) ? await findCheckouts(saved) : null;
+  const list = checkouts?.list.map(({ path, branch, main }) => ({ path, branch, main })) ?? [];
   const picked = checkoutInput
     ? checkouts?.list.find((candidate) => candidate.path === resolve(checkoutInput))
     : undefined;
-  const root = picked && checkouts ? join(picked.path, checkouts.subpath) : saved;
-  const read = await readFolder(root);
-  return {
-    ...read,
-    git: await describeCheckout(root),
-    checkouts: checkouts?.list ?? [],
-    checkout: picked?.path ?? checkouts?.current ?? null,
-  };
+
+  if (picked && checkouts) {
+    const root = join(picked.path, checkouts.subpath);
+    return {
+      ...(await readFolder(root)),
+      git: await describeCheckout(root),
+      checkouts: list,
+      checkout: picked.path,
+    };
+  }
+
+  const [read, git] = await Promise.all([readFolder(saved), describeCheckout(saved)]);
+  const others = checkouts?.list.filter((item) => item.path !== checkouts.current) ?? [];
+  const sets =
+    checkouts && git && others.length > 0
+      ? mergeWorktreeSets(
+          read.sets,
+          { branch: git.branch, path: checkouts.current },
+          await readWorktreeChanges(checkouts.current, checkouts.subpath, others),
+        )
+      : read.sets;
+  return { ...read, sets, git, checkouts: list, checkout: null };
+}
+
+/** How many git commands run at once while scanning worktrees. */
+const WORKTREE_CONCURRENCY = 16;
+
+/** Commits never change, so a merge base found once holds for as long as the bridge runs. */
+const mergeBases = new Map<string, string | null>();
+
+async function mergeBase(repo: string, left: string, right: string): Promise<string | null> {
+  const key = `${left}:${right}`;
+  if (!mergeBases.has(key)) mergeBases.set(key, await git(repo, ["merge-base", left, right]));
+  return mergeBases.get(key) ?? null;
+}
+
+async function mapPool<T, R>(items: T[], size: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(size, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        out[index] = await fn(items[index]);
+      }
+    }),
+  );
+  return out;
+}
+
+/** Loose files at the root form a set named after the root, so they are read as one. */
+const LOOSE = Symbol("loose");
+
+/**
+ * The sets each other worktree has changed since it branched off the saved
+ * folder's checkout — committed, staged, edited or brand new. Only those are
+ * read off its disk: a repository can have hundreds of worktrees, nearly all
+ * holding the same files as the saved folder.
+ */
+async function readWorktreeChanges(
+  current: string,
+  subpath: string,
+  others: Checkout[],
+): Promise<WorktreeCopy[]> {
+  const baseHead = await git(current, ["rev-parse", "HEAD"]);
+  if (!baseHead) return [];
+  const pathspec = subpath || ".";
+  const prefix = subpath ? `${subpath.split(/[\\/]/).join("/")}/` : "";
+
+  const touched = await mapPool(others, WORKTREE_CONCURRENCY, async (checkout) => {
+    const since = (checkout.head && (await mergeBase(current, baseHead, checkout.head))) || baseHead;
+    const [changed, untracked] = await Promise.all([
+      git(checkout.path, ["diff", "--name-only", "-z", "--no-renames", since, "--", pathspec]),
+      git(checkout.path, ["ls-files", "-z", "--others", "--exclude-standard", "--", pathspec]),
+    ]);
+    const names = new Set<string | typeof LOOSE>();
+    for (const file of [...(changed ?? "").split("\0"), ...(untracked ?? "").split("\0")]) {
+      if (!file.startsWith(prefix) || !/\.sql$/i.test(file)) continue;
+      const parts = file.slice(prefix.length).split("/");
+      if (parts.some((part) => part.startsWith(".") || IGNORED_DIRS.has(part))) continue;
+      names.add(parts.length === 1 ? LOOSE : parts[0]);
+    }
+    return { checkout, names };
+  });
+
+  const copies: WorktreeCopy[] = [];
+  for (const { checkout, names } of touched) {
+    const root = join(checkout.path, subpath);
+    const origin: MigrationOrigin = { branch: checkout.branch, path: checkout.path };
+    for (const name of names) {
+      try {
+        const set =
+          name === LOOSE
+            ? (await readLoose(root)).set
+            : (await isDirectory(join(root, name)))
+              ? await readSet(root, join(root, name), name)
+              : null;
+        if (set) copies.push({ origin, set });
+      } catch {
+        // A worktree being deleted or rewritten mid-read just drops out of this read.
+      }
+    }
+  }
+  return copies;
 }
 
 /**
@@ -245,33 +351,49 @@ async function readFolder(root: string): Promise<Pick<RepoRead, "root" | "sets" 
   }
 
   if (loose.length > 0) {
-    const files: ImportedFile[] = [];
-    let newest = 0;
-    for (const name of loose) {
-      const path = join(root, name);
-      const [text, info] = await Promise.all([readFile(path, "utf8"), stat(path)]);
-      files.push({ path: name, text });
-      newest = Math.max(newest, info.mtimeMs);
-    }
-    const parsed = parseMigrationFiles(files);
-    const report = mergeFiles([], parsed);
-    skipped.push(...report.skipped);
-    if (report.steps.length > 0) {
-      const name = basename(root);
-      const found = await readNote(root);
-      sets.push({
-        id: repoSetId(name),
-        name,
-        importedAt: Math.round(newest),
-        steps: report.steps,
-        skipped: [],
-        note: found?.note || undefined,
-        source: { root, path: root, notePath: found?.notePath },
-      });
-    }
+    const read = await readLoose(root, loose);
+    skipped.push(...read.skipped);
+    if (read.set) sets.push(read.set);
   }
 
   return { root, sets, skipped };
+}
+
+/** The .sql files sitting in the root itself, read as one set named after the root. */
+async function readLoose(
+  root: string,
+  names?: string[],
+): Promise<{ set: MigrationSet | null; skipped: string[] }> {
+  const loose =
+    names ??
+    (await readdir(root, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && /\.sql$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+  const files: ImportedFile[] = [];
+  let newest = 0;
+  for (const name of loose) {
+    const path = join(root, name);
+    const [text, info] = await Promise.all([readFile(path, "utf8"), stat(path)]);
+    files.push({ path: name, text });
+    newest = Math.max(newest, info.mtimeMs);
+  }
+  const report = mergeFiles([], parseMigrationFiles(files));
+  if (report.steps.length === 0) return { set: null, skipped: report.skipped };
+  const name = basename(root);
+  const found = await readNote(root);
+  return {
+    set: {
+      id: repoSetId(name),
+      name,
+      importedAt: Math.round(newest),
+      steps: report.steps,
+      skipped: [],
+      note: found?.note || undefined,
+      source: { root, path: root, notePath: found?.notePath },
+    },
+    skipped: report.skipped,
+  };
 }
 
 /**

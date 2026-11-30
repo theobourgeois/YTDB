@@ -17,6 +17,7 @@ import { transactionBadge, transactionNote } from "@/lib/migrations/sql";
 import type { LedgerEntry, MigrationStep, StepStatus } from "@/lib/migrations/types";
 import type { Connection } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { BranchTags } from "./branch-tags";
 import { SchemaChangesView } from "./schema-changes";
 import { SqlDiff } from "./sql-diff";
 
@@ -351,6 +352,7 @@ export function MigrationRow({
                 {pane === "revert" ? (step.revertPath ?? "no revert file") : step.applyPath}
               </span>
             )}
+            <BranchTags origins={step.origins} limit={1} />
             <div className="ml-auto flex shrink-0 items-center gap-1">
               {pane === "schema" && (
                 <Button size="xs" variant="ghost" onClick={actions.onShowDiagram}>

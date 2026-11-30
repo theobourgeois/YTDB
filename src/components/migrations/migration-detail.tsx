@@ -49,6 +49,7 @@ import { useMigrationSet, useMigrations, useRepoRoot } from "@/lib/store/migrati
 import { useQueries } from "@/lib/store/queries";
 import { cn } from "@/lib/utils";
 import { EnvironmentHeader, TargetPicker, type Environment } from "./environment-header";
+import { BranchTags } from "./branch-tags";
 import { LedgerSchemaDialog } from "./ledger-schema-dialog";
 import { MigrationHistory } from "./migration-history";
 import { MigrationsFooter, paneOfView, viewOfPane, type MigrationsPane } from "./migrations-footer";
@@ -89,7 +90,8 @@ export function MigrationDetail({ setId }: { setId: string }) {
   const importedSet = useMigrationSet(setId);
   // A set from the folder is re-read from disk here, the same as on the index,
   // so this page never shows a version of the files that is no longer there.
-  const { root, checkout } = useRepoRoot(connection.id);
+  const { scope, root, checkout } = useRepoRoot(connection.id);
+  const setRepoCheckout = useMigrations((state) => state.setRepoCheckout);
   const repo = useRepo(isRepoSetId(setId) ? root : null, checkout);
   const activeSet = isRepoSetId(setId)
     ? (repo.data?.sets.find((candidate) => candidate.id === setId) ?? null)
@@ -604,7 +606,9 @@ export function MigrationDetail({ setId }: { setId: string }) {
                 {repo.error
                   ? repo.error
                   : isRepoSetId(setId)
-                    ? "That migration is not in the folder on the branch you have checked out."
+                    ? checkout
+                      ? "That migration is not in the folder in the worktree you picked."
+                      : "That migration is not in the folder in any worktree."
                     : "That migration is no longer here."}
               </p>
               <Link href={indexHref} className="text-foreground underline underline-offset-4">
@@ -646,7 +650,9 @@ export function MigrationDetail({ setId }: { setId: string }) {
             <FolderOpenIcon className="size-3.5 shrink-0" />
             <span className="max-w-48 truncate font-mono">{activeSet.source.path}</span>
             {/* The branch the SQL comes from, since a worktree's may not be merged yet. */}
-            {repo.data?.git && (
+            {activeSet.origins ? (
+              <BranchTags origins={activeSet.origins} limit={3} />
+            ) : repo.data?.git && (
               <span className="shrink-0 rounded border px-1.5 font-mono text-[10px]">
                 {repo.data.git.branch}
                 {repo.data.git.dirty && "*"}
@@ -813,6 +819,36 @@ export function MigrationDetail({ setId }: { setId: string }) {
             {(activeSet?.steps.length ?? 0) === 0 && !fromDisk && (
               <div className="p-6">
                 <MigrationDropZone onFiles={onFiles} compact />
+              </div>
+            )}
+            {activeSet.conflicts && (
+              <div className="border-b bg-muted/20 px-4 py-2 text-xs text-muted-foreground">
+                <span className="flex items-center gap-1.5">
+                  <WarningIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  Worktrees disagree on {activeSet.conflicts.length === 1 ? "one file" : `${activeSet.conflicts.length} files`}.
+                  Runs use the copy named first; read another worktree alone to run its copy.
+                </span>
+                <ul className="mt-1 space-y-1 pl-5">
+                  {activeSet.conflicts.map((conflict) => (
+                    <li key={conflict.version} className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px]">{conflict.version}</span>
+                      <span className="rounded border px-1.5 font-mono text-[10px] text-foreground">
+                        {conflict.used.branch}
+                      </span>
+                      {conflict.others.map((other) => (
+                        <Button
+                          key={other.path}
+                          size="xs"
+                          variant="ghost"
+                          title={`Read only ${other.path}`}
+                          onClick={() => setRepoCheckout(scope, other.path)}
+                        >
+                          <span className="font-mono text-[10px]">{other.branch}</span>
+                        </Button>
+                      ))}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
             {activeSet.skipped.length > 0 && fromDisk && (

@@ -67,8 +67,8 @@ type MigrationsState = {
   repoRoots: Record<string, string>;
   setRepoRoot: (scope: string, root: string | null) => void;
   /**
-   * The git worktree each scope reads its folder out of instead, by the
-   * checkout's top folder. Unset means the folder exactly as saved.
+   * The one git worktree each scope reads its folder out of instead, by the
+   * checkout's top folder. Unset means every worktree, folded into one list.
    */
   repoCheckouts: Record<string, string>;
   setRepoCheckout: (scope: string, checkout: string | null) => void;
@@ -283,7 +283,17 @@ export const useMigrations = create<MigrationsState>()(
           history: setId ? state.history.filter((item) => item.setId !== setId) : [],
         })),
     }),
-    { name: STORAGE_KEY },
+    {
+      name: STORAGE_KEY,
+      version: 1,
+      // Unset used to mean the saved folder alone and now means every worktree,
+      // so a worktree picked back then is dropped rather than read as a filter.
+      migrate: (persisted, version) => {
+        const state = persisted as Partial<MigrationsState>;
+        if (version < 1) delete state.repoCheckouts;
+        return state as MigrationsState;
+      },
+    },
   ),
 );
 
