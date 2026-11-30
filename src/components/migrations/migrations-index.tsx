@@ -58,6 +58,7 @@ import { MigrationDropZone, type FolderDrop } from "./migration-import";
 import { MigrationNameDialog } from "./migration-name-dialog";
 import { MigrationsFooter, type MigrationsPane } from "./migrations-footer";
 import { AdoptDialog, type AdoptPlan } from "./adopt-dialog";
+import { BranchTags } from "./branch-tags";
 import { ReleaseView } from "./release-view";
 import { RepoRootDialog } from "./repo-root-dialog";
 import { useRepo } from "./use-repo";
@@ -260,10 +261,11 @@ export function MigrationsIndex() {
     let touched = 0;
     if (!ledger) return { sets: 0, entries };
     for (const set of repoSets) {
-      const plan = applyPlan(set, scopeLedger(ledger, set.name));
-      if (plan.steps.length === 0) continue;
+      // Another worktree's SQL has not reached this branch, so it is never marked as run.
+      const steps = applyPlan(set, scopeLedger(ledger, set.name)).steps.filter((step) => !step.origins);
+      if (steps.length === 0) continue;
       touched += 1;
-      for (const step of plan.steps) {
+      for (const step of steps) {
         entries.push({
           setName: set.name,
           version: step.version,
@@ -337,6 +339,7 @@ export function MigrationsIndex() {
             checkout={repo.data?.checkout ?? null}
             onEdit={() => setEditingRoot(true)}
             onPick={(path) => setRepoCheckout(scope, path)}
+            worktreeCount={repo.data?.checkouts.length ?? 0}
           />
         )}
         <div className="ml-auto flex items-center gap-1">
@@ -447,7 +450,7 @@ export function MigrationsIndex() {
           <p className="text-sm">Nothing in {root} yet.</p>
           <p className="max-w-md text-xs text-muted-foreground">
             Each folder inside it that holds .sql files becomes a migration here, the moment
-            it exists on the branch you have checked out.
+            it exists in any worktree of the repository.
           </p>
         </div>
       ) : empty ? (
@@ -681,16 +684,20 @@ function FilterBar({
   );
 }
 
+/** The picker's first row, standing for every worktree at once. */
+const ALL_WORKTREES: RepoCheckout = { path: "", branch: "All worktrees", main: false };
+
 /**
- * Where the list is being read from, and which branch that folder is on right
- * now. When the repository has other worktrees with the same folder, the branch
- * opens a list of them to read from instead.
+ * Where the list is being read from. When the repository has other worktrees
+ * with the same folder, the list folds them all in, and the picker narrows it
+ * to one of them instead.
  */
 function FolderCaption({
   root,
   git,
   checkouts,
   checkout,
+  worktreeCount,
   onEdit,
   onPick,
 }: {
@@ -698,18 +705,20 @@ function FolderCaption({
   git: { branch: string; commit: string; dirty: boolean } | null;
   checkouts: RepoCheckout[];
   checkout: string | null;
+  worktreeCount: number;
   onEdit: () => void;
-  onPick: (path: string) => void;
+  onPick: (path: string | null) => void;
 }) {
   const [query, setQuery] = useState("");
   // The folder is searched too, so a Conductor workspace is found by its city as well as its branch.
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return checkouts;
+    if (!needle) return [ALL_WORKTREES, ...checkouts];
     return checkouts.filter(
       (item) => item.branch.toLowerCase().includes(needle) || item.path.toLowerCase().includes(needle),
     );
   }, [checkouts, query]);
+  const merged = checkout === null;
   const hover =
     "cursor-pointer rounded-md outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60";
   const branch = git && (
@@ -717,6 +726,9 @@ function FolderCaption({
       {git.branch}
       {git.dirty && "*"}
     </span>
+  );
+  const allChip = (
+    <span className="shrink-0 rounded border px-1.5 text-[10px]">All worktrees</span>
   );
 
   return (
@@ -734,20 +746,24 @@ function FolderCaption({
         <Combobox<RepoCheckout>
           items={shown}
           filter={null}
-          value={checkouts.find((item) => item.path === checkout) ?? null}
+          value={merged ? ALL_WORKTREES : (checkouts.find((item) => item.path === checkout) ?? null)}
           inputValue={query}
           onInputValueChange={(next) => setQuery(next)}
           // Each opening starts from the whole list, not whatever was typed last time.
           onOpenChange={(open) => open && setQuery("")}
           itemToStringLabel={(item) => item.branch}
           isItemEqualToValue={(item, current) => item.path === current.path}
-          onValueChange={(item) => item && onPick(item.path)}
+          onValueChange={(item) => item && onPick(item.path || null)}
         >
           <ComboboxPrimitive.Trigger
-            title={`${git.branch} (${git.commit}${git.dirty ? ", uncommitted changes" : ""}). Read from another worktree.`}
+            title={
+              merged
+                ? `Every worktree of the repository, ${worktreeCount} in all, in one list. Pick one to read it alone.`
+                : `${git.branch} (${git.commit}${git.dirty ? ", uncommitted changes" : ""}). Read from another worktree.`
+            }
             className={cn("flex shrink-0 items-center gap-0.5 px-1 py-0.5", hover)}
           >
-            {branch}
+            {merged ? allChip : branch}
             <CaretUpDownIcon className="size-3" />
           </ComboboxPrimitive.Trigger>
           <ComboboxContent className="w-max min-w-56">
@@ -763,8 +779,12 @@ function FolderCaption({
             <ComboboxEmpty>No matching worktrees</ComboboxEmpty>
             <ComboboxList>
               {(item: RepoCheckout) => (
-                <ComboboxItem key={item.path} value={item} title={item.path}>
-                  <span className="font-mono text-xs">{item.branch}</span>
+                <ComboboxItem key={item.path || "all"} value={item} title={item.path || undefined}>
+                  {item === ALL_WORKTREES ? (
+                    <span className="text-xs">All worktrees</span>
+                  ) : (
+                    <span className="font-mono text-xs">{item.branch}</span>
+                  )}
                 </ComboboxItem>
               )}
             </ComboboxList>
@@ -816,6 +836,15 @@ function MigrationCard({
               <NoteIcon className="size-3.5" />
             </span>
           )}
+          {set.conflicts && (
+            <span
+              title={conflictSummary(set)}
+              className="shrink-0 text-amber-600 dark:text-amber-400"
+            >
+              <WarningIcon className="size-3.5" />
+            </span>
+          )}
+          <BranchTags origins={set.origins} />
         </p>
         <p className="truncate text-xs text-muted-foreground">
           {set.steps.length === 0
@@ -833,6 +862,15 @@ function MigrationCard({
       <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/60" />
     </Link>
   );
+}
+
+function conflictSummary(set: MigrationSet): string {
+  return (set.conflicts ?? [])
+    .map(
+      (conflict) =>
+        `${conflict.version} differs: using ${conflict.used.branch}, also in ${conflict.others.map((item) => item.branch).join(", ")}`,
+    )
+    .join("\n");
 }
 
 /** A migration the ledgers know about but this browser has no files for. */
