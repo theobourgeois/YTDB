@@ -1,5 +1,6 @@
 import "server-only";
 import { execFile } from "node:child_process";
+import { watch, type FSWatcher } from "node:fs";
 import { readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -130,7 +131,11 @@ async function readSet(
 
 async function git(root: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await run("git", ["-C", root, ...args], { timeout: 5_000 });
+    const { stdout } = await run("git", ["-C", root, ...args], {
+      timeout: 5_000,
+      // Reading never refreshes another checkout's index, so it cannot fight a commit there for the lock.
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
     return stdout.trim();
   } catch {
     return null;
@@ -264,6 +269,63 @@ async function mapPool<T, R>(items: T[], size: number, fn: (item: T) => Promise<
 /** Loose files at the root form a set named after the root, so they are read as one. */
 const LOOSE = Symbol("loose");
 
+type Touched = Set<string | typeof LOOSE>;
+
+/**
+ * What one worktree's folder had changed at its last scan. Asking git again
+ * costs a few processes per worktree — seconds, across a hundred of them — so
+ * a scan is kept until a file under the folder changes, the worktree moves to
+ * another commit, or the saved folder's does.
+ */
+type Scan = {
+  repo: string;
+  head: string;
+  since: string;
+  touched: Touched;
+  /** Set by the watcher; a stale scan is redone on the next read. */
+  stale: boolean;
+  watcher: FSWatcher;
+};
+
+/**
+ * Only where watching a folder tree is one subscription to the OS. Elsewhere it
+ * means a watch per folder, a hundred worktrees deep, so every read scans afresh.
+ */
+const CAN_WATCH = process.platform === "darwin" || process.platform === "win32";
+
+/** Kept on `globalThis` so a reloaded module in development does not strand its watchers. */
+const scans: Map<string, Scan> = ((globalThis as { __ytdbWorktreeScans?: Map<string, Scan> })
+  .__ytdbWorktreeScans ??= new Map());
+
+function dropScan(dir: string): void {
+  scans.get(dir)?.watcher.close();
+  scans.delete(dir);
+}
+
+/** A scan with a watcher already on the folder, so a write during the scan itself marks it stale. */
+function watchedScan(dir: string, repo: string): Scan | null {
+  const existing = scans.get(dir);
+  if (existing) return existing;
+  if (!CAN_WATCH) return null;
+  try {
+    const scan: Scan = {
+      repo,
+      head: "",
+      since: "",
+      touched: new Set(),
+      stale: true,
+      watcher: watch(dir, { recursive: true, persistent: false }, () => {
+        scan.stale = true;
+      }),
+    };
+    scan.watcher.on("error", () => dropScan(dir));
+    scans.set(dir, scan);
+    return scan;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The sets each other worktree has changed since it branched off the saved
  * folder's checkout — committed, staged, edited or brand new. Only those are
@@ -280,18 +342,33 @@ async function readWorktreeChanges(
   const pathspec = subpath || ".";
   const prefix = subpath ? `${subpath.split(/[\\/]/).join("/")}/` : "";
 
+  // Worktrees that are gone stop being watched.
+  const live = new Set(others.map((checkout) => join(checkout.path, subpath)));
+  for (const [dir, scan] of scans) if (scan.repo === current && !live.has(dir)) dropScan(dir);
+
   const touched = await mapPool(others, WORKTREE_CONCURRENCY, async (checkout) => {
     const since = (checkout.head && (await mergeBase(current, baseHead, checkout.head))) || baseHead;
+    const scan = watchedScan(join(checkout.path, subpath), current);
+    if (scan && !scan.stale && scan.head === checkout.head && scan.since === since) {
+      return { checkout, names: scan.touched };
+    }
+    if (scan) scan.stale = false;
+
     const [changed, untracked] = await Promise.all([
       git(checkout.path, ["diff", "--name-only", "-z", "--no-renames", since, "--", pathspec]),
       git(checkout.path, ["ls-files", "-z", "--others", "--exclude-standard", "--", pathspec]),
     ]);
-    const names = new Set<string | typeof LOOSE>();
+    const names: Touched = new Set();
     for (const file of [...(changed ?? "").split("\0"), ...(untracked ?? "").split("\0")]) {
       if (!file.startsWith(prefix) || !/\.sql$/i.test(file)) continue;
       const parts = file.slice(prefix.length).split("/");
       if (parts.some((part) => part.startsWith(".") || IGNORED_DIRS.has(part))) continue;
       names.add(parts.length === 1 ? LOOSE : parts[0]);
+    }
+    if (scan) {
+      // A git command that failed says nothing about the folder, so it is asked again next time.
+      Object.assign(scan, { head: checkout.head, since, touched: names });
+      if (changed === null || untracked === null) scan.stale = true;
     }
     return { checkout, names };
   });

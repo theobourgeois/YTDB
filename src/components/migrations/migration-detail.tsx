@@ -21,6 +21,7 @@ import { useAsync } from "@/hooks/use-async";
 import { api } from "@/lib/api";
 import { planTransaction } from "@/lib/migrations/sql";
 import {
+  alignToLedgers,
   applyPlan,
   foreignEntries,
   ledgerEntry,
@@ -93,11 +94,11 @@ export function MigrationDetail({ setId }: { setId: string }) {
   const { scope, root, checkout } = useRepoRoot(connection.id);
   const setRepoCheckout = useMigrations((state) => state.setRepoCheckout);
   const repo = useRepo(isRepoSetId(setId) ? root : null, checkout);
-  const activeSet = isRepoSetId(setId)
+  const readSet = isRepoSetId(setId)
     ? (repo.data?.sets.find((candidate) => candidate.id === setId) ?? null)
     : importedSet;
   /** True when the files live on disk and are only ever read here, never edited. */
-  const fromDisk = Boolean(activeSet?.source);
+  const fromDisk = Boolean(readSet?.source);
   const partners = useSharedLayoutPartners(connection.id);
   const setDraft = useQueries((state) => state.setDraft);
   const goToConnection = useGoToConnection();
@@ -128,20 +129,6 @@ export function MigrationDetail({ setId }: { setId: string }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   // A link from elsewhere, like the release page, can point at one file with #migration-<version>.
   const hashShownRef = useRef<string | null>(null);
-  const loadedVersions = activeSet?.steps.map((step) => step.version).join(",") ?? "";
-  useEffect(() => {
-    const match = /^#migration-(.+)$/.exec(window.location.hash);
-    const target = match ? `${setId}:${match[1]}` : null;
-    if (!match || pane !== "migrations" || hashShownRef.current === target) return;
-    const element = document.getElementById(`migration-${decodeURIComponent(match[1])}`);
-    if (!element) return;
-    hashShownRef.current = target;
-    const version = decodeURIComponent(match[1]);
-    window.requestAnimationFrame(() => {
-      setExpanded((current) => (current.includes(version) ? current : [...current, version]));
-      element.scrollIntoView({ block: "start", behavior: "smooth" });
-    });
-  }, [setId, pane, loadedVersions]);
   /** Versions picked with the rows' checkboxes; while any are, the header's actions cover only them. */
   const [selected, setSelected] = useState<string[]>([]);
   const lastPickedRef = useRef<string | null>(null);
@@ -186,6 +173,28 @@ export function MigrationDetail({ setId }: { setId: string }) {
       return Object.fromEntries(reads);
     },
   );
+
+  // A step another branch renumbered is listed under the version that actually ran.
+  const activeSet = useMemo(
+    () =>
+      readSet &&
+      alignToLedgers([readSet], environmentConnections.map((item) => ledgers.data?.[item.id]?.ledger))[0],
+    [readSet, environmentConnections, ledgers.data],
+  );
+  const loadedVersions = activeSet?.steps.map((step) => step.version).join(",") ?? "";
+  useEffect(() => {
+    const match = /^#migration-(.+)$/.exec(window.location.hash);
+    const target = match ? `${setId}:${match[1]}` : null;
+    if (!match || pane !== "migrations" || hashShownRef.current === target) return;
+    const element = document.getElementById(`migration-${decodeURIComponent(match[1])}`);
+    if (!element) return;
+    hashShownRef.current = target;
+    const version = decodeURIComponent(match[1]);
+    window.requestAnimationFrame(() => {
+      setExpanded((current) => (current.includes(version) ? current : [...current, version]));
+      element.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+  }, [setId, pane, loadedVersions]);
 
   const current = ledgers.data?.[connection.id] ?? null;
   // Every folder numbers its files from 0001, so a ledger only means something

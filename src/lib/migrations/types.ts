@@ -51,6 +51,12 @@ export type MigrationStep = {
   transaction: TransactionMode;
   /** The worktrees this copy was read from, when the saved folder's checkout does not have it. */
   origins?: MigrationOrigin[];
+  /**
+   * Other versions another checkout numbers this same migration as — the same
+   * name and SQL, renumbered on a branch. A ledger row under any of them means
+   * this step ran.
+   */
+  aliases?: string[];
 };
 
 /** A worktree of the repository, named by its branch. */
