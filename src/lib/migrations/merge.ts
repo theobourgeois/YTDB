@@ -8,6 +8,14 @@ function sameSql(left: MigrationStep, right: MigrationStep): boolean {
   return left.checksum === right.checksum && (left.revertSql ?? "") === (right.revertSql ?? "");
 }
 
+/**
+ * The same migration renumbered: one branch took the next free version, then
+ * another landed first and it moved up. The name and SQL survive the move.
+ */
+function renumbered(left: MigrationStep, right: MigrationStep): boolean {
+  return left.version !== right.version && left.name === right.name && sameSql(left, right);
+}
+
 function addOrigin(list: MigrationOrigin[], origin: MigrationOrigin): void {
   if (!list.some((item) => item.path === origin.path)) list.push(origin);
 }
@@ -53,10 +61,22 @@ function fold(into: MigrationSet, intoOrigin: MigrationOrigin, copies: WorktreeC
     (into.conflicts ?? []).map((conflict) => [conflict.version, conflict]),
   );
 
+  let aliased = false;
+
   for (const { origin, set } of [...copies].sort((a, b) => b.set.importedAt - a.set.importedAt)) {
     for (const step of set.steps) {
       const existing = steps.get(step.version);
-      if (!existing) {
+      const moved = existing ? undefined : [...steps.values()].find((item) => renumbered(item, step));
+      if (moved) {
+        // Listed once, under the version seen first; the ledger decides which number it ran as.
+        const aliases = moved.aliases?.includes(step.version)
+          ? moved.aliases
+          : [...(moved.aliases ?? []), step.version];
+        const origins = moved.origins ? [...moved.origins] : undefined;
+        if (origins) addOrigin(origins, origin);
+        steps.set(moved.version, { ...moved, aliases, origins });
+        aliased = true;
+      } else if (!existing) {
         steps.set(step.version, { ...step, origins: [origin] });
       } else if (sameSql(existing, step)) {
         if (existing.origins) {
@@ -80,7 +100,7 @@ function fold(into: MigrationSet, intoOrigin: MigrationOrigin, copies: WorktreeC
   const origins: MigrationOrigin[] = [];
   for (const step of ordered) for (const origin of step.origins ?? []) addOrigin(origins, origin);
   // A worktree whose copy matches adds nothing, and must not float the set to the top.
-  if (origins.length === 0 && conflicts.size === 0) return into;
+  if (origins.length === 0 && conflicts.size === 0) return aliased ? { ...into, steps: ordered } : into;
 
   return {
     ...into,

@@ -32,6 +32,43 @@ export function scopeLedger(
   return { ...ledger, entries: ledger.entries.filter((entry) => entry.setName === setName) };
 }
 
+/**
+ * Lists each renumbered step under the version a ledger ran it as. A branch
+ * that renumbers a migration after it was applied would otherwise show it as
+ * pending under the new number, beside a ledger row nothing matches. Ledgers
+ * are tried in order, so the first one that ran it decides.
+ */
+export function alignToLedgers(
+  sets: MigrationSet[],
+  ledgers: (LedgerResult | null | undefined)[],
+): MigrationSet[] {
+  return sets.map((set) => {
+    if (!set.steps.some((step) => step.aliases?.length)) return set;
+    const ran = ledgers.map(
+      (ledger) => new Set(scopeLedger(ledger, set.name)?.entries.map((entry) => entry.version) ?? []),
+    );
+    const taken = new Set(set.steps.map((step) => step.version));
+    let changed = false;
+    const steps = set.steps.map((step) => {
+      if (!step.aliases?.length || ran.some((versions) => versions.has(step.version))) return step;
+      for (const versions of ran) {
+        // A version another step of this set holds is that step's row, not this one's.
+        const alias = step.aliases.find((version) => versions.has(version) && !taken.has(version));
+        if (!alias) continue;
+        changed = true;
+        return {
+          ...step,
+          version: alias,
+          aliases: [step.version, ...step.aliases.filter((version) => version !== alias)],
+        };
+      }
+      return step;
+    });
+    if (!changed) return set;
+    return { ...set, steps: steps.sort((a, b) => compareVersions(a.version, b.version)) };
+  });
+}
+
 function index(ledger: LedgerResult | null | undefined): Map<string, LedgerEntry> {
   const entries = new Map<string, LedgerEntry>();
   for (const entry of ledger?.entries ?? []) entries.set(entry.version, entry);

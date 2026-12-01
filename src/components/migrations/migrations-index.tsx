@@ -32,6 +32,7 @@ import { useAsync } from "@/hooks/use-async";
 import { api } from "@/lib/api";
 import { buildHistory } from "@/lib/migrations/history";
 import {
+  alignToLedgers,
   applyPlan,
   discoverMigrations,
   matchesFilter,
@@ -112,7 +113,7 @@ export function MigrationsIndex() {
   const filter = useListFilter(scope);
   const setListFilter = useMigrations((state) => state.setListFilter);
   const repo = useRepo(root, checkout);
-  const repoSets = useMemo(
+  const readSets = useMemo(
     () => [...(repo.data?.sets ?? [])].sort((a, b) => b.importedAt - a.importedAt),
     [repo.data],
   );
@@ -138,6 +139,11 @@ export function MigrationsIndex() {
       );
       return Object.fromEntries(reads);
     },
+  );
+
+  const repoSets = useMemo(
+    () => alignToLedgers(readSets, environmentConnections.map((item) => ledgers.data?.[item.id]?.ledger)),
+    [readSets, environmentConnections, ledgers.data],
   );
 
   const findStep = useCallback(
