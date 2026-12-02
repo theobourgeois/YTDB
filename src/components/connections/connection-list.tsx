@@ -17,6 +17,7 @@ import type { Connection } from "@/lib/types";
 import { ConnectionDialog, type ConnectionFormValues } from "./connection-dialog";
 import { ConnectionColorMark } from "./connection-color";
 import { StudioConfigActions } from "./studio-config";
+import { TerminalConfigButton } from "./terminal-config";
 
 function hostOf(url: string): string {
   try {
@@ -116,6 +117,7 @@ export function ConnectionList() {
       <div className="flex items-center justify-between gap-2">
         <h1 className="text-sm font-medium">Connections</h1>
         <div className="flex items-center">
+          <TerminalConfigButton />
           <StudioConfigActions />
           <Button size="sm" variant="ghost" onClick={openNew}>
             <PlusIcon data-icon="inline-start" />

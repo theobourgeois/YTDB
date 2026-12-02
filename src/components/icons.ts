@@ -63,6 +63,8 @@ export {
   PiGitPullRequest as PullRequestIcon,
   PiKey as KeyIcon,
   PiLink as LinkIcon,
+  PiLockSimple as LockIcon,
+  PiLockSimpleOpen as UnlockIcon,
   PiMagnifyingGlass as SearchIcon,
   PiMinus as MinusIcon,
   PiNote as NoteIcon,

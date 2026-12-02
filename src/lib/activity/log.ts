@@ -72,7 +72,16 @@ export function redactConnection(url: unknown): string | null {
 export function redactParams(body: unknown): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return cap(body);
   const entries = Object.entries(body as Record<string, unknown>);
-  return cap(Object.fromEntries(entries.filter(([key]) => key !== "connectionUrl")));
+  return cap(stripUrls(Object.fromEntries(entries.filter(([key]) => key !== "connectionUrl"))));
+}
+
+/** Connection strings nested anywhere in a body, like a config export's, lose their password too. */
+function stripUrls(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripUrls);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, /url$/i.test(key) ? redactConnection(item) : stripUrls(item)]),
+  );
 }
 
 function cap(value: unknown): unknown {
@@ -151,6 +160,11 @@ export function summarizeResult(
         steps: rowCount(value?.steps),
         failed: (value?.failed as Record<string, unknown> | null)?.version ?? null,
         durationMs: value?.durationMs ?? null,
+      };
+    case "cli-config":
+      return {
+        projects: rowCount(value?.projects),
+        written: value?.written ?? false,
       };
     case "reconcile":
       return {

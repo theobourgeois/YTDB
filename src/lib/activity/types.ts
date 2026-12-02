@@ -27,6 +27,7 @@ export const API_ACTIONS = [
   "detect",
   "rehearse",
   "reconcile",
+  "cli-config",
 ] as const;
 
 /** Actions that only ever happen in the browser, reported by the client. */
