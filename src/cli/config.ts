@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveRoot } from "@/lib/migrations/repo";
 import { DEFAULT_LEDGER_SCHEMA, isLedgerSchema } from "@/lib/migrations/types";
@@ -61,7 +61,10 @@ export const CONFIG_EXAMPLE = `{
   ]
 }`;
 
-const PRODUCTION_NAMES = /^(prod|production|live|main)$/i;
+/** Names like prod, Production, jestr-prod or "Live DB" — whole words only, so "producer" is not one. */
+export function looksProtected(name: string): boolean {
+  return /^main$/i.test(name.trim()) || /(^|[^a-z])(prod|production|live)([^a-z]|$)/i.test(name);
+}
 
 function fail(message: string): never {
   throw new Error(`${message}\n\nYTDB reads its projects from ${configPath()}, shaped like:\n${CONFIG_EXAMPLE}`);
@@ -78,7 +81,7 @@ function parseEnvironment(value: unknown, project: string): Environment {
     name,
     // A missing variable is reported when that environment is used, not here, so the others still work.
     url: url ?? "",
-    protected: typeof item.protected === "boolean" ? item.protected : PRODUCTION_NAMES.test(name),
+    protected: typeof item.protected === "boolean" ? item.protected : looksProtected(name),
   };
 }
 
@@ -176,4 +179,142 @@ export function findEnvironment(project: Project, name: string): Environment {
   }
   if (!environment.url) throw new Error(`${environment.name} has no connection string (its url or urlEnv is empty).`);
   return environment;
+}
+
+/** What the browser knows about one project: a migrations folder and the connections that share it. */
+export type ExportedProject = {
+  migrations: string;
+  ledgerSchema: string;
+  environments: { name: string; url: string; protected?: boolean }[];
+};
+
+export type SyncedProject = {
+  name: string;
+  migrations: string;
+  /** How the file compares with the browser, before any write. */
+  state: "new" | "changed" | "same";
+  environments: { name: string; protected: boolean; fromVariable: boolean }[];
+};
+
+export type ConfigSync = {
+  path: string;
+  exists: boolean;
+  written: boolean;
+  projects: SyncedProject[];
+  /** Projects in the file with no folder in the browser, left exactly as they are. */
+  kept: string[];
+};
+
+function sameFolder(raw: unknown, folder: string): boolean {
+  try {
+    return typeof raw === "string" && resolveRoot(raw) === folder;
+  } catch {
+    return false;
+  }
+}
+
+/** JSON with object keys sorted, so key order written by hand never reads as a change. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+      : item,
+  );
+}
+
+function uniqueName(wanted: string, taken: Set<string>): string {
+  let name = wanted;
+  for (let count = 2; taken.has(name.toLowerCase()); count += 1) name = `${wanted}-${count}`;
+  taken.add(name.toLowerCase());
+  return name;
+}
+
+/**
+ * Folds the browser's projects into the config file, matched by migrations
+ * folder. Hand-written parts survive: a project's name and base, other projects,
+ * and any environment that reads its connection string from a variable rather
+ * than holding it. Writes only when `write` is set; otherwise reports the drift.
+ */
+export async function syncProjects(exported: ExportedProject[], write: boolean): Promise<ConfigSync> {
+  const path = configPath();
+  let text: string | null = null;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    // No file yet; the first save creates it.
+  }
+  let file: { projects?: unknown; [key: string]: unknown } = {};
+  if (text !== null) {
+    try {
+      file = JSON.parse(text) as typeof file;
+    } catch (error) {
+      throw new Error(`${path} is not valid JSON, so it was left alone: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const existing = (Array.isArray(file.projects) ? file.projects : []) as (ProjectConfig & Record<string, unknown>)[];
+
+  const folders = exported.map((project) => resolveRoot(project.migrations));
+  const others = existing.filter((item) => !folders.some((folder) => sameFolder(item.migrations, folder)));
+  const taken = new Set(others.map((item) => String(item.name).toLowerCase()));
+
+  const projects: ProjectConfig[] = [];
+  const report: SyncedProject[] = [];
+  for (const [index, project] of exported.entries()) {
+    const folder = folders[index];
+    const before = existing.find((item) => sameFolder(item.migrations, folder));
+    const top = (await locate(folder))?.top;
+    const name = uniqueName(before?.name ?? basename(top ?? folder), taken);
+    const previous = Array.isArray(before?.environments) ? before.environments : [];
+
+    const environments: EnvironmentConfig[] = project.environments.map((environment) => {
+      const old = previous.find((item) => item.name?.toLowerCase() === environment.name.toLowerCase());
+      const isProtected =
+        environment.protected ?? (typeof old?.protected === "boolean" ? old.protected : looksProtected(environment.name));
+      return old?.urlEnv && !old.url
+        ? { name: environment.name, urlEnv: old.urlEnv, protected: isProtected }
+        : { name: environment.name, url: environment.url, protected: isProtected };
+    });
+    // An environment written by hand, reading a variable, has no connection in the browser to replace it.
+    for (const old of previous) {
+      if (old.urlEnv && !old.url && !environments.some((item) => item.name.toLowerCase() === old.name?.toLowerCase())) {
+        environments.push(old);
+      }
+    }
+
+    const next: ProjectConfig = {
+      ...before,
+      name,
+      migrations: before && typeof before.migrations === "string" ? before.migrations : folder,
+      ledgerSchema: project.ledgerSchema,
+      environments,
+    };
+    projects.push(next);
+    report.push({
+      name,
+      migrations: folder,
+      state: !before ? "new" : canonical(before) === canonical(next) ? "same" : "changed",
+      environments: environments.map((item) => ({
+        name: item.name,
+        protected: item.protected === true,
+        fromVariable: Boolean(item.urlEnv && !item.url),
+      })),
+    });
+  }
+
+  const output = `${JSON.stringify({ ...file, projects: [...others, ...projects] }, null, 2)}\n`;
+  if (write && output !== text) {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const temporary = `${path}.${process.pid}.tmp`;
+    await writeFile(temporary, output, { mode: 0o600 });
+    await chmod(temporary, 0o600);
+    await rename(temporary, path);
+  }
+
+  return {
+    path,
+    exists: text !== null || write,
+    written: write,
+    projects: report,
+    kept: others.map((item) => String(item.name)),
+  };
 }

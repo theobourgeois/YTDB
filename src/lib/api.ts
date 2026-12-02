@@ -1,3 +1,4 @@
+import type { ConfigSync, ExportedProject } from "@/cli/config";
 import type { DetectionResult } from "./migrations/detect";
 import type {
   AdoptRequest,
@@ -161,6 +162,12 @@ export const api = {
   /** Brings an open pull request's branch up to date with its base on GitHub. */
   releaseSync: (request: ReleasePullRequestAction) => post<{ number: number }>("/api/release/sync", request),
 
+  /**
+   * Compares the browser's projects with the file the `ytdb` commands read, and
+   * writes them into it when `write` is set.
+   */
+  cliConfig: (projects: ExportedProject[], write: boolean, signal?: AbortSignal) =>
+    post<ConfigSync>("/api/cli-config", { projects, write }, signal),
   /** Writes a folder migration's note beside its SQL; an empty note removes the file. */
   note: (root: string, path: string, note: string, signal?: AbortSignal) =>
     post<NoteResult>("/api/note", { root, path, note }, signal),

@@ -1,12 +1,12 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "pg";
 import { closePools } from "../src/lib/db/pool";
-import { pickProject, readProjects } from "../src/cli/config";
+import { pickProject, readProjects, syncProjects } from "../src/cli/config";
 import { detail, readSnapshot, rehearse, runSteps, status, timeline } from "../src/cli/plane";
 
 const admin = process.env.YTDB_TEST_DATABASE_URL!;
@@ -172,4 +172,94 @@ test("a failing step stops the run and skips the rest", async () => {
   const outcome = await runSteps(snapshot, "apply", { set: "broken", environment: "dev" });
   assert.deepEqual(outcome.steps.map((step) => step.status), ["failed", "skipped"]);
   assert.match(outcome.steps[0].error ?? "", /no_such_table/);
+});
+
+async function withConfig<T>(path: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.YTDB_CONFIG;
+  process.env.YTDB_CONFIG = path;
+  try {
+    return await run();
+  } finally {
+    process.env.YTDB_CONFIG = previous;
+  }
+}
+
+test("saving from the browser merges into the file and keeps what was written by hand", async () => {
+  const path = join(root, "sync", "config.json");
+  const migrations = join(main, "db", "migrations");
+  await mkdir(join(root, "sync"));
+  await writeFile(
+    path,
+    JSON.stringify({
+      editor: "kept",
+      projects: [
+        { name: "other", migrations: join(root, "elsewhere"), environments: [{ name: "x", url: "postgres://x" }] },
+        {
+          name: "mine",
+          base: "develop",
+          migrations,
+          environments: [
+            { name: "dev", url: "postgres://old", protected: true },
+            { name: "ci", urlEnv: "CI_DATABASE_URL" },
+          ],
+        },
+      ],
+    }),
+  );
+  const exported = [
+    {
+      migrations: `${migrations}/`,
+      ledgerSchema: "maintenance",
+      environments: [
+        { name: "dev", url: "postgres://user:secret@localhost/dev" },
+        { name: "Production", url: "postgres://prod" },
+      ],
+    },
+  ];
+
+  await withConfig(path, async () => {
+    const preview = await syncProjects(exported, false);
+    assert.equal(preview.written, false);
+    assert.deepEqual(preview.kept, ["other"]);
+    assert.equal(preview.projects[0].name, "mine");
+    assert.equal(preview.projects[0].state, "changed");
+    assert.deepEqual(preview.projects[0].environments, [
+      { name: "dev", protected: true, fromVariable: false },
+      { name: "Production", protected: true, fromVariable: false },
+      { name: "ci", protected: false, fromVariable: true },
+    ]);
+    assert.match(await readFile(path, "utf8"), /postgres:\/\/old/);
+
+    await syncProjects(exported, true);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(saved.editor, "kept");
+    assert.deepEqual(saved.projects.map((item: { name: string }) => item.name), ["other", "mine"]);
+    assert.equal(saved.projects[1].base, "develop");
+    assert.equal(saved.projects[1].environments[0].url, "postgres://user:secret@localhost/dev");
+    assert.deepEqual(saved.projects[1].environments[2], { name: "ci", urlEnv: "CI_DATABASE_URL" });
+
+    assert.equal((await syncProjects(exported, false)).projects[0].state, "same");
+    const unprotected = [{ ...exported[0], environments: [{ ...exported[0].environments[0], protected: false }] }];
+    assert.equal((await syncProjects(unprotected, false)).projects[0].state, "changed");
+  });
+});
+
+test("a new file is named after the repository, and a broken one is left alone", async () => {
+  const path = join(root, "fresh", "config.json");
+  const exported = [
+    { migrations: join(main, "db", "migrations"), ledgerSchema: "maintenance", environments: [{ name: "main", url: "postgres://m" }] },
+  ];
+  await withConfig(path, async () => {
+    const preview = await syncProjects(exported, false);
+    assert.equal(preview.exists, false);
+    assert.equal(preview.projects[0].state, "new");
+    assert.equal(preview.projects[0].name, "repo");
+    assert.equal(preview.projects[0].environments[0].protected, true);
+    await syncProjects(exported, true);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    await writeFile(path, "{ not json");
+    await assert.rejects(syncProjects(exported, true), /left alone/);
+    assert.equal(await readFile(path, "utf8"), "{ not json");
+  });
 });

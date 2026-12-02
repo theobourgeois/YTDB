@@ -28,7 +28,9 @@ Run from inside a worktree, `status` lists only the migrations that branch adds 
 claude mcp add ytdb -- npx -y @theobourgeois/ytdb mcp
 ```
 
-The commands read projects from `~/.ytdb/config.json` (or `YTDB_CONFIG`). Keep the file private with `chmod 600`:
+The commands read projects from `~/.ytdb/config.json` (or `YTDB_CONFIG`). The easiest way to fill it is **Terminal** on the Connections page. It saves one project per migrations folder, with each connection that uses that folder as an environment. It also lets you choose which environments are protected. Saving again updates those projects and leaves the rest of the file alone, including projects and `urlEnv` environments you wrote by hand. The button shows a dot when the file no longer matches the browser.
+
+To write it by hand instead, keep the file private with `chmod 600`:
 
 ```json
 {
@@ -49,5 +51,5 @@ The commands read projects from `~/.ytdb/config.json` (or `YTDB_CONFIG`). Keep t
 - `url` holds a connection string directly; `urlEnv` names an environment variable to read it from.
 - Both the CLI and the agent use the same ledger as the browser, so a run from any of the three shows up in the others.
 - `base` is the branch that `status` compares against. It defaults to whatever the migrations folder's own checkout has checked out.
-- Environments named `prod`, `production`, `live` or `main` are protected: running against them needs `confirm` set to the environment's name. Set `"protected": true` or `false` to override that.
+- Environments named `main`, or with `prod`, `production` or `live` as a word in their name, are protected: running against them needs `confirm` set to the environment's name. Set `"protected": true` or `false` to override that.
 - `apply` and `revert` take `to` (inclusive) or an exact list of `versions`. `recordOnly` marks steps as run, or not run, without executing any SQL.
