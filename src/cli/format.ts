@@ -1,6 +1,7 @@
 import type { TimelineEvent } from "@/lib/migrations/timeline";
-import type { RehearsalResult } from "@/lib/migrations/types";
+import type { RehearsalResult, StepStatus } from "@/lib/migrations/types";
 import type { MigrationDetail, PreparedRun, RunOutcome, Snapshot, Standing, Status } from "./plane";
+import type { NoteSection, ReleasePlan, ReleaseSource } from "./release";
 
 /** The first line of a note that says something, trimmed to fit a status row. */
 function headline(note: string | null, width = 100): string | null {
@@ -164,5 +165,100 @@ export function formatPlan(prepared: PreparedRun): string {
     lines.push(`  ${step.version} ${step.name}${step.transaction === "unwrapped" ? "  (outside a transaction)" : ""}`);
   }
   if (blockedBy) lines.push(`Stops before ${blockedBy.version} ${blockedBy.name}, which has no revert file.`);
+  return lines.join("\n");
+}
+
+const STATE_TEXT: Record<StepStatus, string> = {
+  applied: "✓",
+  pending: "pending",
+  drifted: "edited since run",
+  unknown: "?",
+};
+
+function sourceText(source: ReleaseSource): string {
+  if (source.kind === "commit") return `${source.sha.slice(0, 7)} ${source.subject}`;
+  const suffix = source.kind === "planned" ? ` (open, ${source.planned === "label" ? "labelled" : "pinned"} for the release)` : "";
+  return `#${source.number} ${source.title}${suffix}`;
+}
+
+function indentLines(text: string, prefix: string): string[] {
+  return text.split("\n").map((line) => (line.trim() ? `${prefix}${line}` : ""));
+}
+
+function sectionLines(label: string, sections: NoteSection[]): string[] {
+  if (sections.length === 0) return [];
+  const lines = [`   ${label}:`];
+  for (const section of sections) {
+    if (sections.length > 1) lines.push(`     ${section.heading}`);
+    lines.push(...indentLines(section.body, "     "));
+  }
+  return lines;
+}
+
+export function formatRelease(plan: ReleasePlan): string {
+  const lines = [
+    `${plan.project} · release ${plan.head.ref} (${plan.head.sha.slice(0, 7)}) → ${plan.base.ref} (${plan.base.sha.slice(0, 7)})`,
+    `${plan.commits} commit(s), ${plan.pullRequests} merged pull request(s).`,
+  ];
+  for (const failure of plan.ledgerErrors) lines.push(`  ! ${failure.environment}: ${failure.error}`);
+  for (const warning of plan.warnings) lines.push(`  ! ${warning}`);
+  lines.push("");
+
+  if (plan.sets.length === 0) {
+    lines.push("No migrations in this release.");
+  } else {
+    lines.push("Migrations, in the order they arrived:");
+    plan.sets.forEach((set, index) => {
+      lines.push("", `${index + 1}. ${set.name}`);
+      const width = Math.max(...set.steps.map((step) => `${step.version} ${step.name}`.length));
+      for (const step of set.steps) {
+        const states = step.states.map((item) => `${item.environment} ${STATE_TEXT[item.state]}`).join("   ");
+        const marks = [step.modified ? "edited" : "", step.hasRevert ? "" : "no revert"].filter(Boolean);
+        lines.push(`   ${`${step.version} ${step.name}`.padEnd(width)}  ${states}${marks.length ? `  (${marks.join(", ")})` : ""}`);
+      }
+      const sources = [...new Set(set.steps.flatMap((step) => step.sources.map(sourceText)))];
+      lines.push(`   From ${sources.join("; ")}`);
+      const rollout = set.rollout;
+      if (!rollout) {
+        lines.push("   No README beside it, so nothing says what has to happen around the deploy.");
+      } else if (rollout.unsorted) {
+        lines.push("   README (no Before/After deploying headings):", ...indentLines(set.note!.trim(), "     "));
+      } else {
+        lines.push(
+          ...sectionLines("Before deploying", rollout.before),
+          ...sectionLines("Rollout", rollout.rollout),
+          ...sectionLines("After deploying", rollout.after),
+        );
+        if (rollout.revert.length > 0) lines.push(`   Revert: in the README under "${rollout.revert[0].heading}".`);
+      }
+    });
+  }
+
+  const environments = plan.sets[0]?.remaining.map((item) => item.environment) ?? [];
+  if (environments.length > 0) {
+    lines.push("", "Still to run:");
+    for (const environment of environments) {
+      if (plan.ledgerErrors.some((item) => item.environment === environment)) {
+        lines.push(`  ${environment}: can't tell, its ledger could not be read`);
+        continue;
+      }
+      const owed = plan.sets.flatMap((set) => {
+        const item = set.remaining.find((candidate) => candidate.environment === environment);
+        if (!item) return [];
+        const parts = [
+          item.pending ? `${item.pending} pending` : "",
+          item.drifted ? `${item.drifted} edited since run` : "",
+          item.unknown ? `${item.unknown} unknown` : "",
+        ].filter(Boolean);
+        return parts.length ? [`${set.name} (${parts.join(", ")})`] : [];
+      });
+      lines.push(`  ${environment}: ${owed.length ? owed.join(", ") : "nothing"}`);
+    }
+  }
+
+  if (plan.unplanned.length > 0) {
+    lines.push("", "Open pull requests with migrations, not in this release:");
+    for (const item of plan.unplanned) lines.push(`  #${item.number} ${item.title} (${item.sets.join(", ")})`);
+  }
   return lines.join("\n");
 }

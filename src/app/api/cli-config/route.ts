@@ -11,9 +11,14 @@ function parseProjects(value: unknown): ExportedProject[] {
       throw new Error("Every project needs a migrations folder and environments");
     }
     if (!isLedgerSchema(item.ledgerSchema)) throw new Error(`"${item.ledgerSchema}" is not a ledger schema`);
+    const release = item.release;
+    if (release && ![release.base, release.head, release.label].every((part) => typeof part === "string")) {
+      throw new Error("Release settings need a base, head and label");
+    }
     return {
       migrations: item.migrations,
       ledgerSchema: item.ledgerSchema,
+      ...(release ? { release: { base: release.base, head: release.head, label: release.label } } : {}),
       environments: item.environments.map((environment) => {
         if (typeof environment?.name !== "string" || !environment.name.trim() || typeof environment.url !== "string") {
           throw new Error("Every environment needs a name and a connection string");

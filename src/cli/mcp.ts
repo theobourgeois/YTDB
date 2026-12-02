@@ -8,18 +8,21 @@ import {
   formatHeader,
   formatPlan,
   formatRehearsal,
+  formatRelease,
   formatRun,
   formatStatus,
   formatTimeline,
   planVerb,
 } from "./format";
 import { detail, execute, prepare, readSnapshot, rehearse, status, timeline, type PreparedRun } from "./plane";
+import { release } from "./release";
 
 const INSTRUCTIONS = `YTDB tracks which SQL migrations each environment (dev, staging, prod…) has run, in a ledger table inside each database.
 A migration is a folder of numbered steps (apply/0001_x.sql with a matching revert/0001_x.sql), usually with a README note on how to roll it out.
 
 - Start with \`status\`: from inside a checkout it lists the migrations this branch adds or changes and where each environment stands.
 - Before running anything, read the migration's note with \`migration\`; it often says what must deploy first.
+- \`release\` answers what has to run before dev ships to main, and in what order: every migration the release brings, where each environment stands, and the README's "Before deploying" and "After deploying" steps. Rollout steps belong in that README, not in your own notes.
 - \`rehearse\` runs pending steps in a transaction that is rolled back, to prove the SQL works against that database.
 - \`apply\` and \`revert\` change the database, and only run on environments that are not protected.
 - Protected environments (prod by default) go through \`apply_protected\` and \`revert_protected\`, which need \`confirm\` set to the environment's name. Only call them after the user has said, in this conversation, to run that migration on that environment. When the client supports it, the user is also asked to approve the exact steps directly.`;
@@ -114,6 +117,30 @@ export function createServer(version: string): McpServer {
       try {
         const { snapshot, warning } = await load(args);
         return text(withWarning(formatStatus(snapshot, status(snapshot, args.scope)), warning));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "release",
+    {
+      title: "Release plan",
+      description:
+        "What has to run before the head branch (origin/dev) ships to the base (origin/main), in order: each migration the release brings, which pull request brought it, where every environment stands, and the Before/After deploying steps from its README. Reads git, GitHub and each ledger; changes nothing.",
+      inputSchema: {
+        ...common,
+        base: z.string().optional().describe("The branch production runs. Defaults to the project's setting, else origin/main."),
+        head: z.string().optional().describe("The branch about to ship. Defaults to the project's setting, else origin/dev."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      try {
+        const { projects, warning } = await readProjects();
+        const { project } = await pickProject(projects, args.cwd ?? process.cwd(), args.project);
+        return text(withWarning(formatRelease(await release(project, { base: args.base, head: args.head })), warning));
       } catch (error) {
         return failure(error);
       }
