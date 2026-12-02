@@ -145,9 +145,9 @@ export function applyPlan(
 }
 
 /**
- * Everything applied, newest first, stopping before `downToVersion` — which stays
- * applied — and stopping early at the first step with no revert file, since the
- * ones below it cannot be reached without skipping that one.
+ * Everything applied, newest first, down to and including `downToVersion`, and
+ * stopping early at the first step with no revert file, since the ones below it
+ * cannot be reached without skipping that one.
  */
 export function revertPlan(
   set: MigrationSet | null,

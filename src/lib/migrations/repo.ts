@@ -326,6 +326,57 @@ function watchedScan(dir: string, repo: string): Scan | null {
   }
 }
 
+/** The sets a checkout has changed since `since` — committed, staged, edited or brand new. */
+async function touchedSince(
+  checkoutPath: string,
+  pathspec: string,
+  prefix: string,
+  since: string,
+): Promise<{ names: Touched; failed: boolean }> {
+  const [changed, untracked] = await Promise.all([
+    git(checkoutPath, ["diff", "--name-only", "-z", "--no-renames", since, "--", pathspec]),
+    git(checkoutPath, ["ls-files", "-z", "--others", "--exclude-standard", "--", pathspec]),
+  ]);
+  const names: Touched = new Set();
+  for (const file of [...(changed ?? "").split("\0"), ...(untracked ?? "").split("\0")]) {
+    if (!file.startsWith(prefix) || !/\.sql$/i.test(file)) continue;
+    const parts = file.slice(prefix.length).split("/");
+    if (parts.some((part) => part.startsWith(".") || IGNORED_DIRS.has(part))) continue;
+    names.add(parts.length === 1 ? LOOSE : parts[0]);
+  }
+  return { names, failed: changed === null || untracked === null };
+}
+
+/**
+ * The migrations one checkout has added or changed since it branched off `base` —
+ * a ref, or the saved folder's checkout when none is given. Null outside git, or
+ * when the base cannot be found.
+ */
+export async function branchChanges(
+  savedInput: string,
+  checkoutPath: string,
+  base: string | null,
+): Promise<{ branch: string; base: string; names: string[] } | null> {
+  const saved = resolveRoot(savedInput);
+  const checkouts = await findCheckouts(saved);
+  if (!checkouts) return null;
+  const [baseHead, head, branch] = await Promise.all([
+    git(base ? checkoutPath : checkouts.current, ["rev-parse", base ?? "HEAD"]),
+    git(checkoutPath, ["rev-parse", "HEAD"]),
+    git(checkoutPath, ["rev-parse", "--abbrev-ref", "HEAD"]),
+  ]);
+  if (!baseHead || !head) return null;
+  const since = (await git(checkoutPath, ["merge-base", baseHead, head])) ?? baseHead;
+  const prefix = checkouts.subpath ? `${checkouts.subpath.split(/[\\/]/).join("/")}/` : "";
+  const { names } = await touchedSince(checkoutPath, checkouts.subpath || ".", prefix, since);
+  const root = join(checkoutPath, checkouts.subpath);
+  return {
+    branch: branch ?? head.slice(0, 7),
+    base: base ?? (await git(checkouts.current, ["rev-parse", "--abbrev-ref", "HEAD"])) ?? baseHead.slice(0, 7),
+    names: [...names].map((name) => (name === LOOSE ? basename(root) : name)).sort(),
+  };
+}
+
 /**
  * The sets each other worktree has changed since it branched off the saved
  * folder's checkout — committed, staged, edited or brand new. Only those are
@@ -354,21 +405,11 @@ async function readWorktreeChanges(
     }
     if (scan) scan.stale = false;
 
-    const [changed, untracked] = await Promise.all([
-      git(checkout.path, ["diff", "--name-only", "-z", "--no-renames", since, "--", pathspec]),
-      git(checkout.path, ["ls-files", "-z", "--others", "--exclude-standard", "--", pathspec]),
-    ]);
-    const names: Touched = new Set();
-    for (const file of [...(changed ?? "").split("\0"), ...(untracked ?? "").split("\0")]) {
-      if (!file.startsWith(prefix) || !/\.sql$/i.test(file)) continue;
-      const parts = file.slice(prefix.length).split("/");
-      if (parts.some((part) => part.startsWith(".") || IGNORED_DIRS.has(part))) continue;
-      names.add(parts.length === 1 ? LOOSE : parts[0]);
-    }
+    const { names, failed } = await touchedSince(checkout.path, pathspec, prefix, since);
     if (scan) {
       // A git command that failed says nothing about the folder, so it is asked again next time.
       Object.assign(scan, { head: checkout.head, since, touched: names });
-      if (changed === null || untracked === null) scan.stale = true;
+      if (failed) scan.stale = true;
     }
     return { checkout, names };
   });
