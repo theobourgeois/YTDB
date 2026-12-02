@@ -108,7 +108,7 @@ export async function readProjects(): Promise<{ projects: Project[]; warning: st
   try {
     text = await readFile(path, "utf8");
   } catch {
-    fail(`No config at ${path}.`);
+    fail(`No config at ${path}. Save one from the Connections page with Terminal, or write it by hand.`);
   }
   let parsed: { projects?: unknown };
   try {
