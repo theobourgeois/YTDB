@@ -9,3 +9,45 @@ YTDB is a fast, local-first PostgreSQL browser and migration tool. Run `npx @the
 ![The timeline of migration runs across all three environments](docs/images/timeline.png)
 
 ![Browsing the products table on prod](docs/images/table.png)
+
+## From the terminal and your agent
+
+The same migration state is available without opening the browser:
+
+```sh
+npx @theobourgeois/ytdb status            # where each environment stands on this branch's migrations
+npx @theobourgeois/ytdb show custom-domains --sql
+npx @theobourgeois/ytdb timeline --env prod
+```
+
+Run from inside a worktree, `status` lists only the migrations that branch adds or changes. On a branch that touches none, it lists the ones some environment hasn't run yet. Add `--json` to get machine-readable output.
+
+`npx @theobourgeois/ytdb mcp` serves the same state to an agent over stdio, along with `rehearse`, `apply` and `revert`:
+
+```sh
+claude mcp add ytdb -- npx -y @theobourgeois/ytdb mcp
+```
+
+The commands read projects from `~/.ytdb/config.json` (or `YTDB_CONFIG`). Keep the file private with `chmod 600`:
+
+```json
+{
+  "projects": [
+    {
+      "name": "main-website",
+      "migrations": "~/code/main-website/src/lib/supabase/migrations",
+      "base": "dev",
+      "environments": [
+        { "name": "dev", "urlEnv": "DEV_DB_URL" },
+        { "name": "prod", "url": "postgresql://…" }
+      ]
+    }
+  ]
+}
+```
+
+- `url` holds a connection string directly; `urlEnv` names an environment variable to read it from.
+- Both the CLI and the agent use the same ledger as the browser, so a run from any of the three shows up in the others.
+- `base` is the branch that `status` compares against. It defaults to whatever the migrations folder's own checkout has checked out.
+- Environments named `prod`, `production`, `live` or `main` are protected: running against them needs `confirm` set to the environment's name. Set `"protected": true` or `false` to override that.
+- `apply` and `revert` take `to` (inclusive) or an exact list of `versions`. `recordOnly` marks steps as run, or not run, without executing any SQL.

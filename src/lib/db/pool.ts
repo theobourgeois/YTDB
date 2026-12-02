@@ -46,3 +46,10 @@ export function getPool(connectionString: string, kind: PoolKind = "explorer"): 
   }
   return pool;
 }
+
+/** Ends every pool, so a one-shot command can exit instead of waiting out the idle timeout. */
+export async function closePools(): Promise<void> {
+  const open = [...pools.values()];
+  pools.clear();
+  await Promise.allSettled(open.map((pool) => pool.end()));
+}

@@ -9,7 +9,8 @@ import { build } from 'esbuild';
 // is read, and the cluster is removed even when an assertion fails.
 const root = await mkdtemp(join(tmpdir(), 'ytdb-timeline-'));
 const data = join(root, 'pg');
-const bundle = join(process.cwd(), 'node_modules', `.ytdb-timeline-tests-${process.pid}.cjs`);
+const tests = ['tests/migration-timeline.test.ts', 'tests/cli-plane.test.ts'];
+const bundles = tests.map((_, index) => join(process.cwd(), 'node_modules', `.ytdb-tests-${process.pid}-${index}.cjs`));
 let started = false;
 try {
   const server = createServer();
@@ -20,15 +21,17 @@ try {
   execFileSync('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-h 127.0.0.1 -p ${port} -k ${root}`, '-w', 'start'], { stdio: 'pipe' });
   started = true;
   await writeFile(join(root, 'server-only.js'), '');
-  await build({ entryPoints: ['tests/migration-timeline.test.ts'], outfile: bundle, bundle: true,
-    platform: 'node', format: 'cjs', packages: 'external',
-    alias: { 'server-only': join(root, 'server-only.js') } });
-  const result = spawnSync(process.execPath, ['--test', bundle], { stdio: 'inherit', env: {
+  for (const [index, entry] of tests.entries()) {
+    await build({ entryPoints: [entry], outfile: bundles[index], bundle: true,
+      platform: 'node', format: 'cjs', packages: 'external',
+      alias: { 'server-only': join(root, 'server-only.js') } });
+  }
+  const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...bundles], { stdio: 'inherit', env: {
     ...process.env, YTDB_TEST_DATABASE_URL: `postgresql://postgres@127.0.0.1:${port}/postgres`,
   } });
   process.exitCode = result.status ?? 1;
 } finally {
   if (started) execFileSync('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
-  await rm(bundle, { force: true });
+  await Promise.all(bundles.map((bundle) => rm(bundle, { force: true })));
   await rm(root, { recursive: true, force: true });
 }
