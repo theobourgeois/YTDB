@@ -47,22 +47,27 @@ export type Snapshot = {
   ledgers: LedgerRead[];
 };
 
+/** What every environment has run. An environment that cannot be read says why instead of failing the rest. */
+export function readLedgers(project: Project): Promise<LedgerRead[]> {
+  return Promise.all(
+    project.environments.map(async (environment): Promise<LedgerRead> => {
+      if (!environment.url) {
+        return { environment: environment.name, ledger: null, error: "no connection string" };
+      }
+      try {
+        return { environment: environment.name, ledger: await readLedger(environment.url, project.ledgerSchema), error: null };
+      } catch (error) {
+        return { environment: environment.name, ledger: null, error: error instanceof Error ? error.message : String(error) };
+      }
+    }),
+  );
+}
+
 export async function readSnapshot(project: Project, checkout: string | null): Promise<Snapshot> {
   const [repo, changes, ledgers] = await Promise.all([
     readRepo(project.migrations, checkout),
     checkout ? branchChanges(project.migrations, checkout, project.base) : Promise.resolve(null),
-    Promise.all(
-      project.environments.map(async (environment): Promise<LedgerRead> => {
-        if (!environment.url) {
-          return { environment: environment.name, ledger: null, error: "no connection string" };
-        }
-        try {
-          return { environment: environment.name, ledger: await readLedger(environment.url, project.ledgerSchema), error: null };
-        } catch (error) {
-          return { environment: environment.name, ledger: null, error: error instanceof Error ? error.message : String(error) };
-        }
-      }),
-    ),
+    readLedgers(project),
   ]);
   return {
     project,

@@ -2,13 +2,17 @@ import { createInterface } from "node:readline/promises";
 import { closePools } from "@/lib/db/pool";
 import { TIMELINE_KINDS, type TimelineKind } from "@/lib/migrations/timeline";
 import { configPath, pickProject, readProjects } from "./config";
-import { formatDetail, formatHeader, formatPlan, formatRehearsal, formatRun, formatStatus, formatTimeline, planVerb } from "./format";
+import { formatDetail, formatHeader, formatPlan, formatRehearsal, formatRelease, formatRun, formatStatus, formatTimeline, planVerb } from "./format";
 import { detail, execute, prepare, readSnapshot, rehearse, status, timeline, type PreparedRun, type RunRequest, type StatusScope } from "./plane";
 import { serve } from "./mcp";
+import { release } from "./release";
 
 export const COMMAND_USAGE = `Commands:
   status [branch|pending|all]   Where each environment stands on this branch's migrations
   show <migration> [--sql]      One migration's note, steps and per-environment state
+  release [--base origin/main] [--head origin/dev]
+                                What has to run before the head branch ships, in order,
+                                with each README's Before/After deploying steps
   timeline [--env <name>] [--migration <name>] [--limit <n>]
                                 Recent runs across environments
   rehearse <migration> --env <name> [--to <version>]
@@ -126,6 +130,12 @@ export async function main(argv: string[], version: string): Promise<number> {
         limit: Number(option(args, "--limit") ?? 20),
       });
       print(result, () => formatTimeline(result.events, result.errors));
+      return 0;
+    }
+
+    if (command === "release") {
+      const result = await release(project, { base: option(args, "--base"), head: option(args, "--head") });
+      print(result, () => formatRelease(result));
       return 0;
     }
 

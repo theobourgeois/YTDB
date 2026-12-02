@@ -17,6 +17,7 @@ import { copySql } from "@/components/sql/sql-source";
 import { useAsync } from "@/hooks/use-async";
 import { api } from "@/lib/api";
 import { useConnections } from "@/lib/store/connections";
+import { DEFAULT_RELEASE_SETTINGS, type ReleaseSettings } from "@/lib/releases/types";
 import { useMigrations, useMigrationsHydrated } from "@/lib/store/migrations";
 import type { Connection } from "@/lib/types";
 
@@ -35,6 +36,14 @@ function projectGroups(connections: Connection[], repoRoots: Record<string, stri
     groups.set(root, group);
   }
   return [...groups.values()];
+}
+
+/** The branches the Release tab compares for this folder, when someone changed them from the defaults. */
+function releaseOf(group: Group, settings: Record<string, ReleaseSettings>): ReleaseSettings | undefined {
+  const defaults = JSON.stringify(DEFAULT_RELEASE_SETTINGS);
+  return group.connections
+    .map((connection) => settings[connection.layoutGroup ?? connection.id])
+    .find((picked) => picked && JSON.stringify({ ...DEFAULT_RELEASE_SETTINGS, ...picked }) !== defaults);
 }
 
 /** Environment names are what `--env` and `confirm` take, so two connections never share one. */
@@ -59,6 +68,7 @@ export function TerminalConfigButton() {
   const connections = useConnections((state) => state.connections);
   const repoRoots = useMigrations((state) => state.repoRoots);
   const ledgerSchema = useMigrations((state) => state.ledgerSchema);
+  const releaseSettings = useMigrations((state) => state.releaseSettings);
   const hydrated = useMigrationsHydrated();
   const [open, setOpen] = useState(false);
   // Connection id → protected, for the ones changed here; the rest keep the file's choice.
@@ -73,6 +83,7 @@ export function TerminalConfigButton() {
     return {
       migrations: group.root,
       ledgerSchema,
+      release: releaseOf(group, releaseSettings),
       environments: group.connections.map((connection, index) => ({
         name: names[index],
         url: connection.url,
@@ -129,7 +140,7 @@ export function TerminalConfigButton() {
           <DialogHeader>
             <DialogTitle>Terminal & agents</DialogTitle>
             <DialogDescription>
-              <code>ytdb status</code>, <code>ytdb show</code> and the agent tools from{" "}
+              <code>ytdb status</code>, <code>ytdb release</code> and the agent tools from{" "}
               <code>ytdb mcp</code> read projects from {report?.path ?? "~/.ytdb/config.json"}. Saving
               writes each migrations folder here and its connections there, in a file only you can read.
             </DialogDescription>

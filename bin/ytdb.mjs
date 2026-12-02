@@ -32,6 +32,7 @@ The origin can also be set with the YTDB_HOSTED_ORIGIN environment variable.
 Commands:
   status [branch|pending|all]   Where each environment stands on this branch's migrations
   show <migration> [--sql]      One migration's note, steps and per-environment state
+  release [--base] [--head]     What has to run before dev ships to main, in order
   timeline [--env <name>]       Recent runs across environments
   rehearse <migration> --env    Prove pending steps in a transaction that is rolled back
   apply <migration> --env       Run pending steps after showing them and asking
@@ -49,7 +50,7 @@ function optionValue(name) {
   return process.argv.find((value) => value.startsWith(prefix))?.slice(prefix.length);
 }
 
-const CLI_COMMANDS = ["status", "show", "timeline", "rehearse", "apply", "revert", "mcp"];
+const CLI_COMMANDS = ["status", "show", "release", "timeline", "rehearse", "apply", "revert", "mcp"];
 
 if (CLI_COMMANDS.includes(process.argv[2])) {
   const cli = join(packageRoot, "dist", "cli.mjs");

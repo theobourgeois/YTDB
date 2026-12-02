@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveRoot } from "@/lib/migrations/repo";
 import { DEFAULT_LEDGER_SCHEMA, isLedgerSchema } from "@/lib/migrations/types";
+import type { ReleaseSettings } from "@/lib/releases/types";
 
 const run = promisify(execFile);
 
@@ -31,6 +32,8 @@ export type ProjectConfig = {
   ledgerSchema?: string;
   /** The ref a branch's migrations are compared against. Defaults to the folder's own checkout. */
   base?: string;
+  /** What `ytdb release` compares. Each part defaults to origin/main, origin/dev and next-release. */
+  release?: Partial<ReleaseSettings>;
   environments: EnvironmentConfig[];
 };
 
@@ -41,6 +44,7 @@ export type Project = {
   migrations: string;
   ledgerSchema: string;
   base: string | null;
+  release: Partial<ReleaseSettings>;
   environments: Environment[];
 };
 
@@ -85,6 +89,16 @@ function parseEnvironment(value: unknown, project: string): Environment {
   };
 }
 
+function parseRelease(value: unknown): Partial<ReleaseSettings> {
+  if (!value || typeof value !== "object") return {};
+  const item = value as Record<string, unknown>;
+  return Object.fromEntries(
+    (["base", "head", "label"] as const)
+      .filter((key) => typeof item[key] === "string" && (item[key] as string).trim())
+      .map((key) => [key, (item[key] as string).trim()]),
+  );
+}
+
 function parseProject(value: unknown): Project {
   const item = value as ProjectConfig;
   if (!item || typeof item.name !== "string" || typeof item.migrations !== "string") {
@@ -98,6 +112,7 @@ function parseProject(value: unknown): Project {
     migrations: resolveRoot(item.migrations),
     ledgerSchema: isLedgerSchema(item.ledgerSchema) ? item.ledgerSchema : DEFAULT_LEDGER_SCHEMA,
     base: typeof item.base === "string" && item.base ? item.base : null,
+    release: parseRelease(item.release),
     environments: item.environments.map((environment) => parseEnvironment(environment, item.name)),
   };
 }
@@ -185,6 +200,8 @@ export function findEnvironment(project: Project, name: string): Environment {
 export type ExportedProject = {
   migrations: string;
   ledgerSchema: string;
+  /** The release branches picked on the Release tab, when they are not the defaults. */
+  release?: ReleaseSettings;
   environments: { name: string; url: string; protected?: boolean }[];
 };
 
@@ -286,6 +303,7 @@ export async function syncProjects(exported: ExportedProject[], write: boolean):
       name,
       migrations: before && typeof before.migrations === "string" ? before.migrations : folder,
       ledgerSchema: project.ledgerSchema,
+      ...(project.release ? { release: project.release } : {}),
       environments,
     };
     projects.push(next);

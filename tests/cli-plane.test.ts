@@ -13,6 +13,9 @@ import { pickProject, readProjects, syncProjects } from "../src/cli/config";
 import { main as runCli } from "../src/cli/main";
 import { createServer } from "../src/cli/mcp";
 import { detail, readSnapshot, rehearse, runSteps, status, timeline } from "../src/cli/plane";
+import { formatRelease } from "../src/cli/format";
+import { parseRolloutNote, release } from "../src/cli/release";
+import type { Project } from "../src/cli/config";
 
 const admin = process.env.YTDB_TEST_DATABASE_URL!;
 assert.match(admin, /^postgresql:\/\/postgres@127\.0\.0\.1:\d+\/postgres$/);
@@ -384,4 +387,100 @@ test("the terminal commands show the plan and refuse to run unasked without a te
     console.error = write;
     console.log = log;
   }
+});
+
+test("a README splits into before, after, rollout and revert by its headings", () => {
+  const note = parseRolloutNote(
+    [
+      "# Feeds",
+      "Calendar feeds.",
+      "## Before deploying the code",
+      "1. Apply 0001.",
+      "### Studio server",
+      "Restart it.",
+      "## After applying",
+      "Check the table.",
+      "## After deploying the code",
+      "```sql",
+      "# not a heading",
+      "```",
+      "## Revert order",
+      "0002 then 0001.",
+      "## Tables",
+      "Just notes.",
+    ].join("\n"),
+  );
+  assert.deepEqual(note.before, [{ heading: "Before deploying the code", body: "1. Apply 0001.\n### Studio server\nRestart it." }]);
+  assert.deepEqual(note.rollout.map((section) => section.heading), ["After applying"]);
+  assert.deepEqual(note.after, [{ heading: "After deploying the code", body: "```sql\n# not a heading\n```" }]);
+  assert.deepEqual(note.revert.map((section) => section.heading), ["Revert order"]);
+  assert.equal(note.unsorted, false);
+
+  assert.deepEqual(parseRolloutNote("# Multi-account rollout (per environment)\n1. Apply 0001.").rollout, [
+    { heading: "Multi-account rollout (per environment)", body: "1. Apply 0001." },
+  ]);
+  assert.equal(parseRolloutNote("# Widgets\nApply before the widget deploy.").unsorted, true);
+});
+
+test("release lists what the head branch brings, where each environment stands, and the README's steps", async () => {
+  const origin = join(root, "release-origin.git");
+  const clone = join(root, "release");
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  await mkdir(clone);
+  git(clone, "init", "-q", "-b", "main");
+  git(clone, "remote", "add", "origin", origin);
+  await writeStep(clone, "older", "0001_create.sql", "CREATE TABLE older (id int);", "DROP TABLE older;");
+  git(clone, "add", ".");
+  git(clone, "commit", "-q", "-m", "older");
+  git(clone, "push", "-q", "origin", "main", "main:dev");
+  git(clone, "checkout", "-q", "-b", "dev");
+  await writeStep(clone, "feeds", "0001_create.sql", "CREATE TABLE feeds (id int);", "DROP TABLE feeds;");
+  await writeStep(clone, "feeds", "0002_token.sql", "ALTER TABLE feeds ADD COLUMN token text;");
+  await writeFile(
+    join(clone, "db", "migrations", "feeds", "README.md"),
+    "# Feeds\n\n## Before deploying the code\nApply 0001 and 0002.\n\n## After deploying the code\nBackfill tokens.\n\n## Revert\n0002 first.\n",
+  );
+  git(clone, "add", ".");
+  git(clone, "commit", "-q", "-m", "Add calendar feeds");
+  git(clone, "push", "-q", "origin", "dev");
+
+  const project: Project = {
+    name: "release-app",
+    migrations: join(clone, "db", "migrations"),
+    ledgerSchema: "ytdb",
+    base: null,
+    release: {},
+    environments: [
+      { name: "dev", url: urlFor("cli_dev"), protected: false },
+      { name: "prod", url: urlFor("cli_prod"), protected: true },
+    ],
+  };
+  await runSteps(await readSnapshot(project, clone), "apply", { set: "feeds", environment: "dev", to: "0001" });
+
+  const plan = await release(project);
+  assert.equal(plan.head.ref, "origin/dev");
+  assert.equal(plan.base.ref, "origin/main");
+  assert.deepEqual(plan.sets.map((set) => set.name), ["feeds"]);
+  const [feeds] = plan.sets;
+  assert.deepEqual(
+    feeds.steps.map((step) => [step.version, step.states.map((item) => item.state), step.hasRevert]),
+    [
+      ["0001", ["applied", "pending"], true],
+      ["0002", ["pending", "pending"], false],
+    ],
+  );
+  assert.deepEqual(feeds.steps[0].sources.map((source) => source.kind === "commit" && source.subject), ["Add calendar feeds"]);
+  assert.equal(feeds.rollout?.before[0].body, "Apply 0001 and 0002.");
+  assert.equal(feeds.rollout?.after[0].body, "Backfill tokens.");
+  assert.ok(plan.warnings.some((warning) => /not a GitHub repository/.test(warning)));
+
+  const text = formatRelease(plan);
+  assert.match(text, /Before deploying:\n {5}Apply 0001 and 0002\./);
+  assert.match(text, /After deploying:\n {5}Backfill tokens\./);
+  assert.match(text, /dev: feeds \(1 pending\)/);
+  assert.match(text, /prod: feeds \(2 pending\)/);
+  assert.match(text, /0002 token +dev pending {3}prod pending {2}\(no revert\)/);
+
+  const narrowed = await release(project, { base: "origin/dev" });
+  assert.deepEqual(narrowed.sets, []);
 });
