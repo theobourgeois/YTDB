@@ -33,6 +33,9 @@ Commands:
   status [branch|pending|all]   Where each environment stands on this branch's migrations
   show <migration> [--sql]      One migration's note, steps and per-environment state
   timeline [--env <name>]       Recent runs across environments
+  rehearse <migration> --env    Prove pending steps in a transaction that is rolled back
+  apply <migration> --env       Run pending steps after showing them and asking
+  revert <migration> --env      Undo applied steps after showing them and asking
   mcp                           Serve migrations to an agent over stdio (Claude Code, T3 Code…)
 
 Commands read projects and connection strings from ~/.ytdb/config.json
@@ -46,7 +49,7 @@ function optionValue(name) {
   return process.argv.find((value) => value.startsWith(prefix))?.slice(prefix.length);
 }
 
-const CLI_COMMANDS = ["status", "show", "timeline", "mcp"];
+const CLI_COMMANDS = ["status", "show", "timeline", "rehearse", "apply", "revert", "mcp"];
 
 if (CLI_COMMANDS.includes(process.argv[2])) {
   const cli = join(packageRoot, "dist", "cli.mjs");

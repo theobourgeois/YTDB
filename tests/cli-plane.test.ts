@@ -4,9 +4,14 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "pg";
 import { closePools } from "../src/lib/db/pool";
 import { pickProject, readProjects, syncProjects } from "../src/cli/config";
+import { main as runCli } from "../src/cli/main";
+import { createServer } from "../src/cli/mcp";
 import { detail, readSnapshot, rehearse, runSteps, status, timeline } from "../src/cli/plane";
 
 const admin = process.env.YTDB_TEST_DATABASE_URL!;
@@ -262,4 +267,121 @@ test("a new file is named after the repository, and a broken one is left alone",
     await assert.rejects(syncProjects(exported, true), /left alone/);
     assert.equal(await readFile(path, "utf8"), "{ not json");
   });
+});
+
+type ToolResult = { isError?: boolean; content: { type: string; text: string }[] };
+
+/** An agent session over an in-memory link; `answer` plays the person when the server asks. */
+async function agent(answer?: (message: string) => { action: "accept" | "decline" | "cancel"; content?: Record<string, string> }) {
+  const client = new McpClient({ name: "test", version: "0" }, { capabilities: answer ? { elicitation: { form: {} } } : {} });
+  const asked: string[] = [];
+  if (answer) {
+    client.setRequestHandler(ElicitRequestSchema, async (request) => {
+      const message = String(request.params.message);
+      asked.push(message);
+      return answer(message);
+    });
+  }
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = createServer("test");
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = (await client.callTool({ name, arguments: { cwd: join(feature, "db"), ...args } })) as ToolResult;
+    return { error: result.isError === true, text: result.content.map((item) => item.text).join("\n") };
+  };
+  return { call, asked, close: () => client.close() };
+}
+
+async function stepState(set: string, environment: string): Promise<string[]> {
+  const snapshot = await snapshotIn(feature);
+  return detail(snapshot, set, false).steps.map(
+    (step) => step.environments.find((item) => item.environment === environment)!.status,
+  );
+}
+
+test("apply never reaches a protected environment, and apply_protected only reaches protected ones", async () => {
+  await writeStep(feature, "tools", "0001_create.sql", "CREATE TABLE tools (id int);", "DROP TABLE tools;");
+  const session = await agent();
+  try {
+    const plain = await session.call("apply", { set: "tools", environment: "prod" });
+    assert.equal(plain.error, true);
+    assert.match(plain.text, /apply_protected/);
+    const wrongTool = await session.call("apply_protected", { set: "tools", environment: "dev", confirm: "dev" });
+    assert.match(wrongTool.text, /not protected; use apply/);
+    const wrongName = await session.call("apply_protected", { set: "tools", environment: "prod", confirm: "dev" });
+    assert.match(wrongName.text, /pass confirm: "prod"/);
+    assert.deepEqual(await stepState("tools", "prod"), ["pending"]);
+
+    const dev = await session.call("apply", { set: "tools", environment: "dev" });
+    assert.equal(dev.error, false, dev.text);
+    assert.deepEqual(await stepState("tools", "dev"), ["applied"]);
+
+    // Without a way to ask the person, the confirm the agent passes is the gate.
+    const prod = await session.call("apply_protected", { set: "tools", environment: "prod", confirm: "prod" });
+    assert.equal(prod.error, false, prod.text);
+    assert.deepEqual(await stepState("tools", "prod"), ["applied"]);
+  } finally {
+    await session.close();
+  }
+});
+
+test("a client that can ask puts the exact steps to the person, and only their typed name runs them", async () => {
+  await writeStep(feature, "parts", "0001_create.sql", "CREATE TABLE parts (id int);", "DROP TABLE parts;");
+  await writeStep(feature, "parts", "0002_column.sql", "ALTER TABLE parts ADD COLUMN name text;", "ALTER TABLE parts DROP COLUMN name;");
+  let reply: { action: "accept" | "decline"; content?: Record<string, string> } = { action: "decline" };
+  const session = await agent(() => reply);
+  try {
+    const declined = await session.call("apply_protected", { set: "parts", environment: "prod", confirm: "prod" });
+    assert.match(declined.text, /did not approve/);
+    assert.match(session.asked[0], /Apply 2 steps of parts on prod \(protected\)/);
+    assert.match(session.asked[0], /0001 create\n {2}0002 column/);
+
+    reply = { action: "accept", content: { confirm: "dev" } };
+    assert.match((await session.call("apply_protected", { set: "parts", environment: "prod", confirm: "prod" })).text, /did not match/);
+    assert.deepEqual(await stepState("parts", "prod"), ["pending", "pending"]);
+
+    reply = { action: "accept", content: { confirm: "prod" } };
+    const approved = await session.call("apply_protected", { set: "parts", environment: "prod", confirm: "prod", to: "0001" });
+    assert.equal(approved.error, false, approved.text);
+    assert.deepEqual(await stepState("parts", "prod"), ["applied", "pending"]);
+
+    const asked = session.asked.length;
+    const revert = await session.call("revert_protected", { set: "parts", environment: "prod", confirm: "prod" });
+    assert.equal(revert.error, false, revert.text);
+    assert.match(session.asked[asked], /Revert 1 step of parts on prod/);
+    assert.deepEqual(await stepState("parts", "prod"), ["pending", "pending"]);
+  } finally {
+    await session.close();
+  }
+});
+
+test("the terminal commands show the plan and refuse to run unasked without a terminal", async () => {
+  await writeStep(feature, "bolts", "0001_create.sql", "CREATE TABLE bolts (id int);", "DROP TABLE bolts;");
+  const cwd = process.cwd();
+  const errors: string[] = [];
+  const write = console.error;
+  const log = console.log;
+  console.error = (...items: unknown[]) => void errors.push(items.join(" "));
+  console.log = () => {};
+  process.chdir(feature);
+  try {
+    assert.equal(await runCli(["apply", "bolts", "--env", "dev"], "test"), 1);
+    assert.match(errors.join("\n"), /Apply 1 step of bolts on dev:\n {2}0001 create[\s\S]*pass --yes/);
+    assert.equal(await runCli(["apply", "bolts", "--env", "prod", "--yes"], "test"), 1);
+    assert.match(errors.at(-1) ?? "", /pass --confirm prod/);
+    assert.equal(await runCli(["apply", "bolts", "--env", "prod", "--confirm", "dev"], "test"), 1);
+    assert.deepEqual(await stepState("bolts", "dev"), ["pending"]);
+    assert.deepEqual(await stepState("bolts", "prod"), ["pending"]);
+
+    assert.equal(await runCli(["apply", "bolts", "--env", "dev", "--yes"], "test"), 0);
+    assert.equal(await runCli(["apply", "bolts", "--env", "prod", "--confirm", "prod"], "test"), 0);
+    assert.deepEqual(await stepState("bolts", "prod"), ["applied"]);
+    assert.equal(await runCli(["revert", "bolts", "--env", "dev", "--yes"], "test"), 0);
+    assert.deepEqual(await stepState("bolts", "dev"), ["pending"]);
+  } finally {
+    process.chdir(cwd);
+    console.error = write;
+    console.log = log;
+  }
 });

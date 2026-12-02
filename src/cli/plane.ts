@@ -210,7 +210,7 @@ export function detail(snapshot: Snapshot, name: string, withSql: boolean): Migr
 export type RunRequest = {
   set: string;
   environment: string;
-  /** Apply: the last version to run. Revert: the version to stop above, which stays applied. */
+  /** Apply: the last version to run. Revert: the oldest version to revert, after everything newer. */
   to?: string;
   /** Exactly these versions instead of a range. */
   versions?: string[];
@@ -273,16 +273,21 @@ function plan(
   return versions ? selectedRevertPlan(set, ledger, versions) : revertPlan(set, ledger, request.to);
 }
 
-export async function runSteps(
-  snapshot: Snapshot,
-  direction: MigrationDirection,
-  request: RunRequest,
-): Promise<RunOutcome> {
+/** What a run would do, worked out before anyone is asked to approve it. */
+export type PreparedRun = {
+  environment: Environment;
+  set: MigrationSet;
+  direction: MigrationDirection;
+  recordOnly: boolean;
+  steps: MigrationStep[];
+  blockedBy: RunPlan["blockedBy"];
+};
+
+/** Resolves a run to its exact steps, refusing out-of-order applies, without touching the database. */
+export function prepare(snapshot: Snapshot, direction: MigrationDirection, request: RunRequest): PreparedRun {
   const environment = findEnvironment(snapshot.project, request.environment);
-  guard(environment, request.confirm);
   const set = findSet(snapshot, request.set);
   const { steps, blockedBy } = plan(snapshot, set, environment, direction, request);
-  const recordOnly = request.recordOnly === true;
 
   if (direction === "apply" && !request.allowOutOfOrder) {
     const late = outOfOrderSteps(scopeLedger(ledgerFor(snapshot, environment.name).ledger, set.name), steps);
@@ -293,7 +298,22 @@ export async function runSteps(
       );
     }
   }
+  return { environment, set, direction, recordOnly: request.recordOnly === true, steps, blockedBy };
+}
 
+export async function runSteps(
+  snapshot: Snapshot,
+  direction: MigrationDirection,
+  request: RunRequest,
+): Promise<RunOutcome> {
+  guard(findEnvironment(snapshot.project, request.environment), request.confirm);
+  return execute(snapshot, prepare(snapshot, direction, request), request.confirm);
+}
+
+/** Runs a prepared plan as it stands. A protected environment still needs its name as `confirm`. */
+export async function execute(snapshot: Snapshot, prepared: PreparedRun, confirm: string | undefined): Promise<RunOutcome> {
+  const { environment, set, direction, recordOnly, steps, blockedBy } = prepared;
+  guard(environment, confirm);
   const outcomes: StepOutcome[] = [];
   let stopped = false;
   for (const step of steps) {

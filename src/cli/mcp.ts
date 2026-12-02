@@ -2,9 +2,18 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import * as z from "zod";
 import { TIMELINE_KINDS } from "@/lib/migrations/timeline";
-import { pickProject, readProjects } from "./config";
-import { formatDetail, formatHeader, formatRehearsal, formatRun, formatStatus, formatTimeline } from "./format";
-import { detail, readSnapshot, rehearse, runSteps, status, timeline } from "./plane";
+import { findEnvironment, pickProject, readProjects } from "./config";
+import {
+  formatDetail,
+  formatHeader,
+  formatPlan,
+  formatRehearsal,
+  formatRun,
+  formatStatus,
+  formatTimeline,
+  planVerb,
+} from "./format";
+import { detail, execute, prepare, readSnapshot, rehearse, status, timeline, type PreparedRun } from "./plane";
 
 const INSTRUCTIONS = `YTDB tracks which SQL migrations each environment (dev, staging, prod…) has run, in a ledger table inside each database.
 A migration is a folder of numbered steps (apply/0001_x.sql with a matching revert/0001_x.sql), usually with a README note on how to roll it out.
@@ -12,7 +21,8 @@ A migration is a folder of numbered steps (apply/0001_x.sql with a matching reve
 - Start with \`status\`: from inside a checkout it lists the migrations this branch adds or changes and where each environment stands.
 - Before running anything, read the migration's note with \`migration\`; it often says what must deploy first.
 - \`rehearse\` runs pending steps in a transaction that is rolled back, to prove the SQL works against that database.
-- \`apply\` and \`revert\` change the database. Protected environments (prod by default) refuse unless \`confirm\` is the environment's name — only pass it after the user has said to run on that environment in this conversation.`;
+- \`apply\` and \`revert\` change the database, and only run on environments that are not protected.
+- Protected environments (prod by default) go through \`apply_protected\` and \`revert_protected\`, which need \`confirm\` set to the environment's name. Only call them after the user has said, in this conversation, to run that migration on that environment. When the client supports it, the user is also asked to approve the exact steps directly.`;
 
 const common = {
   project: z.string().optional().describe("Project name from the YTDB config. Defaults to the one this checkout belongs to."),
@@ -22,13 +32,14 @@ const common = {
     .describe("A folder inside the checkout to read, when it is not the server's working directory."),
 };
 
-const runShape = {
+const target = {
   ...common,
   set: z.string().describe("The migration's name — its folder, like custom-domains."),
   environment: z.string().describe("The environment to run against, like dev."),
   versions: z.array(z.string()).optional().describe("Exactly these step versions, instead of a range."),
-  confirm: z.string().optional().describe("The environment's name. Required for protected environments; only after the user said so."),
 };
+
+const confirmField = z.string().describe("The environment's name, like prod. Only after the user said to run there.");
 
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }] };
@@ -45,11 +56,43 @@ async function load(args: { project?: string; cwd?: string }) {
   return { snapshot, warning };
 }
 
+function finish(outcome: Awaited<ReturnType<typeof execute>>) {
+  return { ...text(formatRun(outcome)), isError: outcome.steps.some((step) => step.status === "failed") };
+}
+
+/**
+ * Asks the person directly, past the agent, to approve a run on a protected
+ * environment. A client that cannot ask leaves the tool's own permission
+ * prompt and \`confirm\` as the gate.
+ */
+async function approve(server: McpServer, prepared: PreparedRun): Promise<void> {
+  const elicitation = server.server.getClientCapabilities()?.elicitation;
+  if (!elicitation || (elicitation.url && !elicitation.form)) return;
+  const name = prepared.environment.name;
+  const answer = await server.server.elicitInput({
+    mode: "form",
+    message: `${formatPlan(prepared)}\n\nType ${name} to ${planVerb(prepared).toLowerCase()} ${prepared.steps.length === 1 ? "it" : "them"}.`,
+    requestedSchema: {
+      type: "object",
+      properties: { confirm: { type: "string", title: `Type ${name} to approve` } },
+      required: ["confirm"],
+    },
+  });
+  if (answer.action !== "accept") throw new Error(`The user did not approve this on ${name}. Nothing ran.`);
+  if (String(answer.content?.confirm ?? "").trim() !== name) {
+    throw new Error(`The name typed did not match ${name}. Nothing ran.`);
+  }
+}
+
 function withWarning(body: string, warning: string | null): string {
   return warning ? `${body}\n\n! ${warning}` : body;
 }
 
 export async function serve(version: string): Promise<void> {
+  await createServer(version).connect(new StdioServerTransport());
+}
+
+export function createServer(version: string): McpServer {
   const server = new McpServer({ name: "ytdb", version }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
@@ -131,7 +174,11 @@ export async function serve(version: string): Promise<void> {
       title: "Dry-run migrations",
       description:
         "Runs a migration's pending steps against an environment inside one transaction and rolls it all back, to prove the SQL works there. Nothing is kept, but it does take the same locks while it runs.",
-      inputSchema: { ...runShape, to: z.string().optional().describe("The last version to include.") },
+      inputSchema: {
+        ...target,
+        to: z.string().optional().describe("The last version to include."),
+        confirm: confirmField.optional().describe("The environment's name. Required for protected environments; only after the user said so."),
+      },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
@@ -145,54 +192,79 @@ export async function serve(version: string): Promise<void> {
     },
   );
 
-  server.registerTool(
-    "apply",
-    {
-      title: "Apply migrations",
-      description:
-        "Applies a migration's pending steps to an environment, oldest first, each in its own transaction with its ledger row. Stops at the first failure. Reads the SQL from this checkout.",
-      inputSchema: {
-        ...runShape,
-        to: z.string().optional().describe("The last version to apply."),
-        recordOnly: z.boolean().optional().describe("Mark the steps as run without running their SQL, for a change made by hand."),
-        allowOutOfOrder: z.boolean().optional().describe("Run steps older than one this environment already has."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    async (args) => {
-      try {
-        const { snapshot } = await load(args);
-        const outcome = await runSteps(snapshot, "apply", args);
-        return { ...text(formatRun(outcome)), isError: outcome.steps.some((step) => step.status === "failed") };
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
+  const applyFields = {
+    to: z.string().optional().describe("The last version to apply."),
+    recordOnly: z.boolean().optional().describe("Mark the steps as run without running their SQL, for a change made by hand."),
+    allowOutOfOrder: z.boolean().optional().describe("Run steps older than one this environment already has."),
+  };
+  const revertFields = {
+    to: z.string().optional().describe("The oldest version to revert; it is reverted too, after everything newer."),
+    recordOnly: z.boolean().optional().describe("Remove the ledger rows without running any SQL."),
+  };
+  const descriptions = {
+    apply:
+      "Applies a migration's pending steps to an environment, oldest first, each in its own transaction with its ledger row. Stops at the first failure. Reads the SQL from this checkout.",
+    revert:
+      "Reverts a migration's applied steps on an environment, newest first, using the revert files. Stops at a step with no revert file.",
+  };
 
-  server.registerTool(
-    "revert",
-    {
-      title: "Revert migrations",
-      description:
-        "Reverts a migration's applied steps on an environment, newest first, using the revert files. Stops at a step with no revert file.",
-      inputSchema: {
-        ...runShape,
-        to: z.string().optional().describe("The oldest version to revert; it is reverted too, after everything newer."),
-        recordOnly: z.boolean().optional().describe("Remove the ledger rows without running any SQL."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    async (args) => {
-      try {
-        const { snapshot } = await load(args);
-        const outcome = await runSteps(snapshot, "revert", args);
-        return { ...text(formatRun(outcome)), isError: outcome.steps.some((step) => step.status === "failed") };
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
+  for (const direction of ["apply", "revert"] as const) {
+    const fields = direction === "apply" ? applyFields : revertFields;
+    const verb = direction === "apply" ? "Apply" : "Revert";
 
-  await server.connect(new StdioServerTransport());
+    server.registerTool(
+      direction,
+      {
+        title: `${verb} migrations`,
+        description: `${descriptions[direction]} Refuses protected environments; those go through ${direction}_protected.`,
+        inputSchema: { ...target, ...fields },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      },
+      async (args) => {
+        try {
+          const { snapshot } = await load(args);
+          const environment = findEnvironment(snapshot.project, args.environment);
+          if (environment.protected) {
+            throw new Error(
+              `${environment.name} is protected, so this tool will not run there. If the user said to, use ${direction}_protected with confirm: "${environment.name}".`,
+            );
+          }
+          return finish(await execute(snapshot, prepare(snapshot, direction, args), undefined));
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    );
+
+    server.registerTool(
+      `${direction}_protected`,
+      {
+        title: `${verb} migrations on a protected environment`,
+        description:
+          `${descriptions[direction]} Only for protected environments, like prod. ` +
+          "Kept apart from the other tool so approving one never approves the other.",
+        inputSchema: { ...target, ...fields, confirm: confirmField },
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      },
+      async (args) => {
+        try {
+          const { snapshot } = await load(args);
+          const environment = findEnvironment(snapshot.project, args.environment);
+          if (!environment.protected) {
+            throw new Error(`${environment.name} is not protected; use ${direction} instead.`);
+          }
+          if (args.confirm !== environment.name) {
+            throw new Error(`${environment.name} is protected. Ask the user, then pass confirm: "${environment.name}".`);
+          }
+          const prepared = prepare(snapshot, direction, args);
+          if (prepared.steps.length > 0) await approve(server, prepared);
+          return finish(await execute(snapshot, prepared, args.confirm));
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    );
+  }
+
+  return server;
 }

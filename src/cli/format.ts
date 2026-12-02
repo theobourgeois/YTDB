@@ -1,6 +1,6 @@
 import type { TimelineEvent } from "@/lib/migrations/timeline";
 import type { RehearsalResult } from "@/lib/migrations/types";
-import type { MigrationDetail, RunOutcome, Snapshot, Standing, Status } from "./plane";
+import type { MigrationDetail, PreparedRun, RunOutcome, Snapshot, Standing, Status } from "./plane";
 
 /** The first line of a note that says something, trimmed to fit a status row. */
 function headline(note: string | null, width = 100): string | null {
@@ -143,5 +143,26 @@ export function formatTimeline(events: (TimelineEvent & { environment: string })
       )
     : ["No runs recorded."];
   for (const error of errors) lines.push(`! ${error}`);
+  return lines.join("\n");
+}
+
+/** The verb a plan is asked about in, like "Apply" or "Mark as reverted". */
+export function planVerb(prepared: Pick<PreparedRun, "direction" | "recordOnly">): string {
+  if (prepared.recordOnly) return prepared.direction === "apply" ? "Mark as run" : "Mark as not run";
+  return prepared.direction === "apply" ? "Apply" : "Revert";
+}
+
+/** Exactly which steps a run would touch, for whoever approves it. */
+export function formatPlan(prepared: PreparedRun): string {
+  const { environment, set, steps, blockedBy } = prepared;
+  const where = `${set.name} on ${environment.name}${environment.protected ? " (protected)" : ""}`;
+  if (steps.length === 0) {
+    return `Nothing to ${prepared.direction} in ${where}.${blockedBy ? ` ${blockedBy.version} ${blockedBy.name} has no revert file.` : ""}`;
+  }
+  const lines = [`${planVerb(prepared)} ${steps.length} step${steps.length === 1 ? "" : "s"} of ${where}:`];
+  for (const step of steps) {
+    lines.push(`  ${step.version} ${step.name}${step.transaction === "unwrapped" ? "  (outside a transaction)" : ""}`);
+  }
+  if (blockedBy) lines.push(`Stops before ${blockedBy.version} ${blockedBy.name}, which has no revert file.`);
   return lines.join("\n");
 }

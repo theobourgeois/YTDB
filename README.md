@@ -18,7 +18,11 @@ The same migration state is available without opening the browser:
 npx @theobourgeois/ytdb status            # where each environment stands on this branch's migrations
 npx @theobourgeois/ytdb show custom-domains --sql
 npx @theobourgeois/ytdb timeline --env prod
+npx @theobourgeois/ytdb rehearse custom-domains --env dev
+npx @theobourgeois/ytdb apply custom-domains --env dev --to 0003
 ```
+
+`apply` and `revert` print the exact steps first and ask before running. On a protected environment you have to type its name; `--yes` skips the question everywhere else, and `--confirm prod` stands in for typing it in scripts.
 
 Run from inside a worktree, `status` lists only the migrations that branch adds or changes. On a branch that touches none, it lists the ones some environment hasn't run yet. Add `--json` to get machine-readable output.
 
@@ -27,6 +31,19 @@ Run from inside a worktree, `status` lists only the migrations that branch adds 
 ```sh
 claude mcp add ytdb -- npx -y @theobourgeois/ytdb mcp
 ```
+
+Protected environments get their own tools, `apply_protected` and `revert_protected`, so a permission you give for one never covers the other. A setup that lets the agent read freely and run on dev, while asking every time for prod, looks like this in `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__ytdb__status", "mcp__ytdb__migration", "mcp__ytdb__timeline", "mcp__ytdb__rehearse", "mcp__ytdb__apply"],
+    "ask": ["mcp__ytdb__apply_protected", "mcp__ytdb__revert_protected"]
+  }
+}
+```
+
+The protected tools also need `confirm` set to the environment's name. When the client supports MCP elicitation, the server goes on to show you the exact steps and asks you to type the name yourself, so the agent alone can never approve a prod run.
 
 The commands read projects from `~/.ytdb/config.json` (or `YTDB_CONFIG`). The easiest way to fill it is **Terminal** on the Connections page. It saves one project per migrations folder, with each connection that uses that folder as an environment. It also lets you choose which environments are protected. Saving again updates those projects and leaves the rest of the file alone, including projects and `urlEnv` environments you wrote by hand. The button shows a dot when the file no longer matches the browser.
 
